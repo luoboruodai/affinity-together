@@ -63,7 +63,7 @@ func TestNativePanelParityControlsAndDiscussionReadState(t *testing.T) {
 	smallFont = makeFont(11, 400)
 	headingFont = makeFont(25, 600)
 	titleFont = makeFont(15, 600)
-	h, _, _ := createWnd.Call(0, addr(name), addr(ptr("Together panel regression")), 0xcf0000, 0, 0, 400, 640, 0, 0, appInstance, 0)
+	h, _, _ := createWnd.Call(0, addr(name), addr(ptr("Together panel regression")), 0x02cf0000, 0, 0, 400, 640, 0, 0, appInstance, 0)
 	if h == 0 {
 		t.Fatal("native regression panel unavailable")
 	}

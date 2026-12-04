@@ -130,7 +130,7 @@ func newID() string {
 	return hex.EncodeToString(b[:])
 }
 func (p *panel) add(id int, cls, txt string, style uint32) {
-	h, _, _ := createWnd.Call(0, addr(ptr(cls)), addr(ptr(txt)), uintptr(0x40000000|style), 0, 0, 0, 0, p.h, uintptr(id), appInstance, 0)
+	h, _, _ := createWnd.Call(0, addr(ptr(cls)), addr(ptr(txt)), uintptr(0x40000000|0x04000000|style), 0, 0, 0, 0, p.h, uintptr(id), appInstance, 0)
 	p.controls[id] = h
 	send(h, 0x30, panelFont, 1)
 }
@@ -1152,7 +1152,7 @@ func main() {
 	smallFont = makeFont(11, 400)
 	headingFont = makeFont(25, 600)
 	titleFont = makeFont(15, 600)
-	ui.h, _, _ = createWnd.Call(0x8, addr(wc.Name), addr(ptr("Affinity Together")), 0xcf0000, 0x80000000, 0x80000000, signed(dpi(366)), signed(dpi(610)), 0, 0, appInstance, 0)
+	ui.h, _, _ = createWnd.Call(0x8, addr(wc.Name), addr(ptr("Affinity Together")), 0x02cf0000, 0x80000000, 0x80000000, signed(dpi(366)), signed(dpi(610)), 0, 0, appInstance, 0)
 	if ui.h == 0 {
 		return
 	}

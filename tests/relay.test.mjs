@@ -56,11 +56,21 @@ async function setup(t, options = {}) {
     Server.prototype.listen = function() { throw Error('Client attempted inbound listener'); };
     const fixture = ${fixture.toString()};
     const events = [], host = fixture(), session = new Session(host, event => events.push(event));
+    const {readFile,writeFile}=await import('node:fs/promises');
     session.scheduleHost = () => {}; session.schedulePresence = () => {};
     process.on('message', async ({ id, op, data }) => {
       try {
         let result;
-        if (op === 'start') await session.start(data);
+        if (op === 'fileHost') {
+          host.documentDirectory=async()=>${JSON.stringify(directory)};
+          host.exportDocument=async file=>writeFile(file,JSON.stringify(host.doc));
+          host.openDocument=async file=>{
+            if (host.doc.documentId) throw Error("Test guest must start empty");
+            Object.assign(host.doc,JSON.parse(await readFile(file,"utf8")),{documentId:"received"});
+            return host.doc.documentId;
+          };
+          if (data.empty) { for (const property of Object.keys(host.doc)) delete host.doc[property]; }
+        } else if (op === 'start') await session.start(data);
         else if (op === 'say') await session.say(data.kind, data.text, data.target, data.at, data.requestId);
         else if (op === 'step') await session.step();
         else if (op === 'pull') { session.accept(await session.request({op:'sync'})); session.publish(); }
@@ -229,4 +239,22 @@ test("stdio cancellation bypasses a queued start without contacting Affinity", a
     assert.deepEqual(events.filter(event => event.type === "progress").map(event => [event.stage, event.active]),
       [["applyingChanges", true], ["applyingChanges", false]]);
   } finally { await session.close(); }
+});
+
+test("ten-character rooms deliver a fresh file to an empty guest before applying later edits", async t => {
+  const {client,url,requests,backend}=await setup(t);
+  const owner=client(), guest=client();
+  await owner.send("fileHost",{empty:false}); await guest.send("fileHost",{empty:true});
+  await owner.send("start",{mode:"create",transport:"relay",relayURL:url,name:"Host"});
+  const {token}=await owner.send("state");
+  assert.match(token,/^(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])[A-Za-z0-9]{10}$/);
+  await owner.send("mutate",{name:"Edited during handoff"}); await owner.send("step");
+  await guest.send("start",{mode:"join",token,relayURL:url,name:"Guest"});
+  assert.equal((await guest.send("state")).doc.documentId,"received");
+  await guest.send("step");
+  assert.equal((await guest.send("state")).doc.layers[0].name,"Edited during handoff");
+  assert.ok(requests.some(r=>r.method==="PUT" && r.encrypted));
+  assert.ok(requests.some(r=>r.method==="GET" && r.url.endsWith("/document") && r.encrypted));
+  await owner.send("close"); assert.equal(backend.rooms.size,0);
+  await assert.rejects(client().send("start",{mode:"join",relayURL:url,token,name:"Too late"}),e=>e.code==="ROOM_CLOSED");
 });

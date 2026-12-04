@@ -91,7 +91,10 @@ try{
  await until(()=>run('list',app.pid,116).includes('Windows 图层评论'),'comment row');
  await until(()=>button(125)?.text.includes('1 条未读'),'own-discussion reply notification');
  await until(()=>button(134)?.visible,'reply card appears within room');
+ await delay(400);
+ await until(()=>{const color=JSON.parse(run('pixel',app.pid,134,5,48));return color.r===44&&color.g===47&&color.b===49},'reply card actually paints above scrolling list');
  await screen('09-reply-notice');
+ await screen('09-reply-notice-desktop',app.pid,'desktop');
  click(125);await until(()=>button(129)?.visible,'reply history opens');
  assert.ok(run('list',app.pid,129).includes('远端回复该评论'));
  run('select',app.pid,129,0);
@@ -148,7 +151,7 @@ try{
   run('show',app.pid);
   checks.push('Installed canvas calibrates against a CI synthetic Affinity HWND; real desktop frames show remote cursor, geometry/selection changes and comment proximity preview');
  }catch(error){await finishRecording(canvasRecorder,canvasDirectory,'canvas');canvasRecorder=null;run('show',app.pid);captureLimits.push({name:'foreground canvas input',message:error.message})}
- await guest.close();guest=null;await until(()=>button(110)?.text.includes('1 人在线'),'guest leaves');click(119);
+ await guest.close();guest=null;await until(()=>button(110)?.text.includes('1 人在线'),'guest leaves');run('menu',app.pid,126,'leave');
  await until(()=>button(101)?.visible,'owner returns to lobby');
  // Reverse direction, using the same current SDK fixture baseline.
  const ownerFixture=memoryHost(await fixture());owner=new Session(ownerFixture,()=>{});await owner.start({mode:'create',name:'另一端房主',transport:'relay',relayURL:service});
@@ -157,7 +160,7 @@ try{
  await until(()=>button(110)?.text.includes('2 人在线'),'reverse room membership');
  await screen('07-native-joined');
  assert.ok((await fixture()).loads>0);assert.ok((await fixture()).lastLoaded.endsWith('.afpackage'));checks.push('Installed native application starts without an active document and downloads/opens the owner file through its ten-character token');
- click(119);await until(()=>button(101)?.visible,'native guest leaves');await owner.close();owner=null;
+ run('menu',app.pid,126,'leave');await until(()=>button(101)?.visible,'native guest leaves');await owner.close();owner=null;
  checks.push('Both owner and guest leave through native UI and their room sessions close');
 }finally{
  await finishRecording(canvasRecorder,canvasDirectory,'canvas');canvasRecorder=null;

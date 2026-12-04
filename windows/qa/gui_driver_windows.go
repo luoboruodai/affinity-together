@@ -319,6 +319,51 @@ func main() {
 		os.Exit(6)
 	}
 	switch op {
+	case "menu":
+		if id != 126 || len(os.Args) < 5 {
+			os.Exit(2)
+		}
+		proc("SetForegroundWindow").Call(h)
+		proc("PostMessageW").Call(child, 0xf5, 0, 0)
+		time.Sleep(180 * time.Millisecond)
+		foreground, _, _ := proc("GetForegroundWindow").Call()
+		var activePID uint32
+		proc("GetWindowThreadProcessId").Call(foreground, address(&activePID))
+		if activePID != pid {
+			os.Exit(10)
+		}
+		key := func(code uintptr) {
+			proc("keybd_event").Call(code, 0, 0, 0)
+			time.Sleep(25 * time.Millisecond)
+			proc("keybd_event").Call(code, 0, 2, 0)
+			time.Sleep(25 * time.Millisecond)
+		}
+		key(0x24)
+		switch os.Args[4] {
+		case "align":
+		case "leave":
+			key(0x28)
+		case "quit":
+			key(0x23)
+		default:
+			key(0x1b)
+			os.Exit(2)
+		}
+		key(0x0d)
+	case "pixel":
+		if len(os.Args) < 6 {
+			os.Exit(2)
+		}
+		var box rect
+		proc("GetWindowRect").Call(child, address(&box))
+		x, y := int32(number(os.Args[4])), int32(number(os.Args[5]))
+		if x < 0 || y < 0 || x >= box.R-box.L || y >= box.B-box.T {
+			os.Exit(9)
+		}
+		dc, _, _ := proc("GetDC").Call(0)
+		color, _, _ := g.NewProc("GetPixel").Call(dc, uintptr(box.L+x), uintptr(box.T+y))
+		proc("ReleaseDC").Call(0, dc)
+		json.NewEncoder(os.Stdout).Encode(map[string]uint32{"r": uint32(color) & 255, "g": uint32(color>>8) & 255, "b": uint32(color>>16) & 255})
 	case "set":
 		b, e := os.ReadFile(os.Args[4])
 		if e != nil {
