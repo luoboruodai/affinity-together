@@ -345,19 +345,59 @@ func main() {
 			os.Exit(2)
 		}
 		proc("SetForegroundWindow").Call(h)
-		proc("PostMessageW").Call(child, 0xf5, 0, 0)
-		time.Sleep(180 * time.Millisecond)
-		foreground, _, _ := proc("GetForegroundWindow").Call()
-		var activePID uint32
-		proc("GetWindowThreadProcessId").Call(foreground, address(&activePID))
-		if activePID != pid {
-			os.Exit(10)
+		var button rect
+		proc("GetWindowRect").Call(child, address(&button))
+		proc("SetCursorPos").Call(uintptr((button.L+button.R)/2), uintptr((button.T+button.B)/2))
+		proc("mouse_event").Call(2, 0, 0, 0, 0)
+		time.Sleep(45 * time.Millisecond)
+		proc("mouse_event").Call(4, 0, 0, 0, 0)
+		opened := false
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			proc("EnumWindows").Call(syscall.NewCallback(func(other, l uintptr) uintptr {
+				var owner uint32
+				proc("GetWindowThreadProcessId").Call(other, address(&owner))
+				name := make([]uint16, 64)
+				proc("GetClassNameW").Call(other, address(&name[0]), uintptr(len(name)))
+				if owner == pid && syscall.UTF16ToString(name) == "#32768" {
+					opened = true
+					return 0
+				}
+				return 1
+			}), 0)
+			if opened {
+				break
+			}
+			time.Sleep(40 * time.Millisecond)
 		}
-		key := func(code uintptr) {
-			proc("keybd_event").Call(code, 0, 0, 0)
-			time.Sleep(25 * time.Millisecond)
-			proc("keybd_event").Call(code, 0, 2, 0)
-			time.Sleep(25 * time.Millisecond)
+		if !opened {
+			fmt.Fprintln(os.Stderr, "The visible room menu did not open after its actual pointer click")
+			os.Exit(12)
+		}
+		key := func(code uint16) {
+			for _, up := range []bool{false, true} {
+				event := struct {
+					Kind uint32
+					Pad  uint32
+					Data [32]byte
+				}{Kind: 1}
+				binary.LittleEndian.PutUint16(event.Data[:], code)
+				scan, _, _ := proc("MapVirtualKeyW").Call(uintptr(code), 0)
+				binary.LittleEndian.PutUint16(event.Data[2:], uint16(scan))
+				flags := uint32(0)
+				if code == 0x24 || code == 0x28 || code == 0x23 {
+					flags |= 1
+				}
+				if up {
+					flags |= 2
+				}
+				binary.LittleEndian.PutUint32(event.Data[4:], flags)
+				sent, _, _ := proc("SendInput").Call(1, address(&event), uintptr(unsafe.Sizeof(event)))
+				if sent != 1 {
+					fmt.Fprintln(os.Stderr, "Native menu key input was rejected")
+					os.Exit(13)
+				}
+				time.Sleep(40 * time.Millisecond)
+			}
 		}
 		key(0x24)
 		switch os.Args[4] {
@@ -371,6 +411,7 @@ func main() {
 			os.Exit(2)
 		}
 		key(0x0d)
+		fmt.Print("Native room menu selected " + os.Args[4])
 	case "pixel":
 		if len(os.Args) < 6 {
 			os.Exit(2)
