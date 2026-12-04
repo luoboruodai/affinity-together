@@ -27,6 +27,11 @@ try {
   & $bundled windows/qa/gui-smoke.mjs $target $Evidence
   if ($LASTEXITCODE -ne 0) {throw 'Installed native GUI checks failed'}
 } finally {$env:PATH=$oldPath}
+if ($env:TOGETHER_RUN_INTEROP -eq '1') {
+  $env:TOGETHER_INSTALLED_RESOURCES = Join-Path $target 'resources'
+  & $bundled tests/live-mac-windows.mjs win32 2>&1 | Tee-Object -FilePath (Join-Path $Evidence 'mac-windows-interop.txt')
+  if ($LASTEXITCODE -ne 0) {throw 'Cross-system room interoperability check failed'}
+}
 # Repeat the exact installer as an in-place upgrade while all test rooms are closed.
 Run-Installer
 $upgrade=Start-Process -FilePath $exe -ArgumentList '--version' -RedirectStandardOutput (Join-Path $Evidence 'installed-version.txt') -Wait -PassThru

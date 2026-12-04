@@ -1,6 +1,11 @@
 name: Windows release
 on:
   workflow_dispatch:
+    inputs:
+      cross_system:
+        description: Test both room directions with a waiting Mac
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -50,6 +55,9 @@ jobs:
       - name: Build release and per-user installer
         run: ./windows/ci.ps1 -Stage build
       - name: Install, exercise installed GUI, upgrade, uninstall
+        env:
+          TOGETHER_RUN_INTEROP: ${{ inputs.cross_system && '1' || '0' }}
+          TOGETHER_INTEROP_INVITE: ${{ inputs.cross_system && secrets.TOGETHER_INTEROP_INVITE || '' }}
         run: ./windows/ci.ps1 -Stage smoke
       - name: Upload installer, portable build and evidence
         if: always()

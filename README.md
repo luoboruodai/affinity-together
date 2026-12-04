@@ -6,6 +6,8 @@ Work on matching copies of an Affinity document with up to eight people. Share a
 
 ![Two collaborators reviewing a layer on the Affinity canvas](docs/media/comment-preview.png)
 
+[Watch the 12-second Mac canvas recording](https://github.com/luoboruodai/affinity-together/releases/download/v0.3.1/Affinity-Together-0.3.1-macOS-Canvas.mp4) · [Windows build and install checks](https://github.com/luoboruodai/affinity-together/actions/workflows/windows-release.yml)
+
 ## Install
 
 | Platform | Installer |

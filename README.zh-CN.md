@@ -6,6 +6,8 @@
 
 ![Affinity 画布上的双人评论预览](docs/media/comment-preview.png)
 
+[观看 12 秒 Mac 画布实录](https://github.com/luoboruodai/affinity-together/releases/download/v0.3.1/Affinity-Together-0.3.1-macOS-Canvas.mp4) · [Windows 原生构建与安装记录](https://github.com/luoboruodai/affinity-together/actions/workflows/windows-release.yml)
+
 ## 安装
 
 | 平台 | 安装器 |

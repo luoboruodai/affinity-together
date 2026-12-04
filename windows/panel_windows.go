@@ -43,6 +43,7 @@ const (
 	markID
 	reactionID
 	retryID
+	onlineCountID
 )
 
 type postIntent struct {
@@ -68,6 +69,7 @@ type panel struct {
 	reactionFail                                                     map[string]any
 	wait, noticeUntil, recoveryStart, sentAt                         time.Time
 	lastStatus, lastView                                             string
+	presenceWidth                                                    int32
 	suppress                                                         bool
 	reduceMotion                                                     bool
 }
@@ -105,13 +107,13 @@ func (p *panel) init() {
 	for _, c := range []struct {
 		id   int
 		name string
-	}{{joinID, "加入房间"}, {createID, "创建房间"}, {submitID, "加入房间"}, {cancelID, "取消"}, {inviteID, "＋"}, {alignID, "对齐画布"}, {commentsID, "评论"}, {chatID, "发言"}, {activityID, "动态"}, {sendID, "发送"}, {leaveID, "离开房间"}, {backID, "返回"}, {markID, "画布选点"}, {reactionID, "表情"}, {retryID, "重试"}} {
+	}{{joinID, "加入房间"}, {createID, "创建房间"}, {submitID, "加入房间"}, {cancelID, "取消"}, {inviteID, "＋"}, {alignID, "对齐画布"}, {commentsID, "评论"}, {chatID, "发言"}, {activityID, "动态"}, {sendID, "发送"}, {leaveID, "离开房间"}, {backID, "返回"}, {markID, "画布选点"}, {reactionID, "表情"}, {retryID, "重试"}, {membersID, "在线成员"}} {
 		p.add(c.id, "BUTTON", c.name, 0x1000b)
 	}
 	for _, c := range []struct {
 		id int
 		t  string
-	}{{titleID, "Together"}, {nameLabel, "你的名字"}, {tokenLabel, "邀请令牌"}, {statusID, ""}, {membersID, ""}} {
+	}{{titleID, "Together"}, {nameLabel, "你的名字"}, {tokenLabel, "邀请令牌"}, {statusID, ""}, {onlineCountID, ""}} {
 		p.add(c.id, "STATIC", c.t, 0x80)
 	}
 	for _, id := range []int{nameID, tokenID, draftID} {
@@ -239,6 +241,8 @@ func (p *panel) action(id int) {
 		if p.busy {
 			p.bridge.send(map[string]any{"op": "cancel"})
 		}
+	case membersID:
+		p.memberMenu()
 	case inviteID:
 		if clipboard(p.h, p.token) {
 			p.tell("已复制房间令牌")
@@ -298,6 +302,33 @@ func (p *panel) confirmExit() bool {
 	v, _, _ := ui32.NewProc("MessageBoxW").Call(p.h, addr(ptr("其他成员仍在协作。结束房间后，此邀请令牌将失效。")), addr(ptr("结束房间？")), 0x124)
 	return v == 6
 }
+func (p *panel) memberMenu() {
+	menu, _, _ := ui32.NewProc("CreatePopupMenu").Call()
+	defer ui32.NewProc("DestroyMenu").Call(menu)
+	for i, person := range p.peers {
+		text := str(person, "name")
+		if activity := str(person, "action"); activity != "" {
+			text += "　" + activity
+		}
+		ui32.NewProc("AppendMenuW").Call(menu, 0, uintptr(i+1), addr(ptr(strings.ReplaceAll(text, "&", "&&"))))
+	}
+	var button uiRect
+	ui32.NewProc("GetWindowRect").Call(p.controls[membersID], addr(&button))
+	ui32.NewProc("TrackPopupMenu").Call(menu, 0x120, signed(button.L), signed(button.B+dpi(4)), 0, p.h, 0)
+}
+
+func (p *panel) layoutPresence() {
+	width := dpi(int32(min(len(p.peers), 4)) * 21)
+	gap, top := dpi(16), dpi(48)
+	move(p.controls[membersID], gap, top, width, dpi(40))
+	show(p.controls[membersID], width > 0)
+	move(p.controls[inviteID], gap+width, top, dpi(36), dpi(40))
+	show(p.controls[inviteID], true)
+	move(p.controls[onlineCountID], gap+width+dpi(36), top+dpi(9), dpi(66), dpi(25))
+	show(p.controls[onlineCountID], true)
+	p.presenceWidth = width
+}
+
 func (p *panel) emojiMenu() {
 	if p.closed || p.leaving {
 		return
@@ -522,7 +553,18 @@ func (p *panel) refresh() {
 		for _, m := range p.peers {
 			names = append(names, str(m, "name"))
 		}
-		p.text(membersID, fmt.Sprintf("%d 人在线　%s", len(names), strings.Join(names, "、")))
+		count := fmt.Sprintf("%d 人在线", len(names))
+		p.text(membersID, count+"　"+strings.Join(names, "、"))
+		p.text(onlineCountID, count)
+		if dpi(int32(min(len(names), 4))*21) != p.presenceWidth {
+			p.layoutPresence()
+		}
+		enabled(p.controls[inviteID], p.token != "" && !p.closed && !p.leaving)
+		if p.notice == "已复制房间令牌" && time.Now().Before(p.noticeUntil) {
+			p.text(inviteID, "✓")
+		} else {
+			p.text(inviteID, "＋")
+		}
 		hint, ok := p.cvs.status()
 		aligned := "对齐画布"
 		if ok {
@@ -596,8 +638,7 @@ func (p *panel) render(force bool) {
 		p.text(titleID, p.title)
 		loc(titleID, gap, dpi(14), full-dpi(80), dpi(31))
 		loc(leaveID, w-gap-dpi(78), dpi(14), dpi(78), dpi(28))
-		loc(membersID, gap, dpi(54), full-dpi(136), dpi(25))
-		loc(inviteID, w-gap-dpi(133), dpi(48), dpi(32), dpi(32))
+		p.layoutPresence()
 		loc(alignID, w-gap-dpi(96), dpi(48), dpi(96), dpi(32))
 		if p.thread > 0 {
 			p.text(backID, "‹ 返回讨论")
@@ -727,6 +768,30 @@ func (p *panel) drawItem(d *uiDraw) {
 	r := d.Box
 	dc := d.DC
 	id := int(d.ID)
+	if id == membersID || id == inviteID {
+		fill(dc, r, bg)
+		side := dpi(25)
+		top := (r.B - r.T - side) / 2
+		if id == membersID {
+			for index, person := range p.peers[:min(len(p.peers), 4)] {
+				x := dpi(21 * int32(index))
+				canAvatar(dc, person, x+dpi(1), top+dpi(1), side-dpi(2))
+			}
+		} else {
+			disc := uiRect{0, top, side, top + side}
+			rounded(dc, disc, fieldBg, side/2)
+			symbol := getText(d.Window)
+			color := ink
+			if symbol == "✓" {
+				color = accent
+			}
+			label(dc, symbol, &disc, panelFont, color, 0x25)
+		}
+		if d.State&0x10 != 0 {
+			ui32.NewProc("DrawFocusRect").Call(dc, addr(&r))
+		}
+		return
+	}
 	if id == listID {
 		fill(dc, r, bg)
 		if int(d.Item) >= len(p.display) {

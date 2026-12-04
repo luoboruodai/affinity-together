@@ -202,6 +202,8 @@ type canvas struct {
 	activityWindows       map[string]uintptr
 	hovered, selected     int
 	hoverSince, warmUntil time.Time
+	hoverLeft             time.Time
+	lastPreviewID         int
 	previewFrame          canRect
 	pointer               bool
 	lastPointer           canPoint
@@ -405,6 +407,10 @@ func (c *canvas) clearPointer() {
 	}
 }
 func (c *canvas) hide() {
+	c.hovered = 0
+	c.hoverLeft = time.Time{}
+	c.warmUntil = time.Time{}
+	c.previewFrame = canRect{}
 	for _, h := range c.activityWindows {
 		canHide(h)
 	}
@@ -596,7 +602,7 @@ func (c *canvas) overComment(p canPoint) bool {
 	if c.panel != 0 && canWindowRect(c.panel).contains(p) {
 		return true
 	}
-	if c.hovered != 0 && c.preview != 0 && c.previewFrame.contains(p) {
+	if c.hovered != 0 && c.previewOpen() && c.previewFrame.inset(-4).contains(p) {
 		return true
 	}
 	for _, h := range c.pins {
@@ -609,37 +615,68 @@ func (c *canvas) overComment(p canPoint) bool {
 func (c *canvas) roomRect() canRect {
 	return c.safeRoom(canPoint{c.rect.L + c.rect.width()/2, c.rect.T + c.rect.height()/2})
 }
-func (c *canvas) safeRoom(anchor canPoint) canRect {
-	room := c.rect.inset(16)
-	if c.panel == 0 {
+func (c *canvas) safeRoom(anchor canPoint, minimum ...int32) canRect {
+	screen := c.rect
+	if c.host != 0 {
+		screen = canWorkArea(anchor)
+	}
+	var panel *canRect
+	if c.panel != 0 {
+		visible, _, _ := canVisible.Call(c.panel)
+		if visible != 0 {
+			r := canWindowRect(c.panel)
+			panel = &r
+		}
+	}
+	width, height := int32(0), int32(0)
+	if len(minimum) == 2 {
+		width, height = minimum[0], minimum[1]
+	}
+	return canSafeRoom(c.rect, screen, panel, anchor, width, height)
+}
+func canWorkArea(anchor canPoint) canRect {
+	packed := uintptr(uint64(uint32(anchor.X)) | uint64(uint32(anchor.Y))<<32)
+	monitor, _, _ := canUser.NewProc("MonitorFromPoint").Call(packed, 2)
+	info := struct {
+		Size         uint32
+		Screen, Work canRect
+		Flags        uint32
+	}{Size: 40}
+	ok, _, _ := canUser.NewProc("GetMonitorInfoW").Call(monitor, uintptr(unsafe.Pointer(&info)))
+	if ok == 0 {
+		return canRect{anchor.X - 16384, anchor.Y - 16384, anchor.X + 16384, anchor.Y + 16384}
+	}
+	return info.Work
+}
+func canSafeRoom(canvas, screen canRect, panel *canRect, anchor canPoint, minWidth, minHeight int32) canRect {
+	area := canRect{max(canvas.L, screen.L), max(canvas.T, screen.T), min(canvas.R, screen.R), min(canvas.B, screen.B)}
+	room := area.inset(16)
+	fits := func(r canRect) bool { return r.valid() && r.width() >= minWidth && r.height() >= minHeight }
+	if !fits(room) {
+		return canRect{}
+	}
+	if panel == nil || panel.L >= area.R || panel.R <= area.L || panel.T >= area.B || panel.B <= area.T {
 		return room
 	}
-	visible, _, _ := canVisible.Call(c.panel)
-	if visible == 0 {
-		return room
-	}
-	cut := canWindowRect(c.panel)
-	if cut.L >= room.R || cut.R <= room.L || cut.T >= room.B || cut.B <= room.T {
-		return room
-	}
-	options := []canRect{{room.L, room.T, min(room.R, cut.L-16), room.B}, {max(room.L, cut.R+16), room.T, room.R, room.B}, {room.L, room.T, room.R, min(room.B, cut.T-16)}, {room.L, max(room.T, cut.B+16), room.R, room.B}}
+	cut := canRect{max(area.L, panel.L), max(area.T, panel.T), min(area.R, panel.R), min(area.B, panel.B)}
+	candidates := []canRect{{area.L, area.T, cut.L, area.B}, {cut.R, area.T, area.R, area.B}, {area.L, area.T, area.R, cut.T}, {area.L, cut.B, area.R, area.B}}
 	best := canRect{}
+	bestDistance := int64(math.MaxInt64)
 	bestArea := int64(0)
-	hasAnchor := false
-	for _, r := range options {
-		if !r.valid() {
+	for _, candidate := range candidates {
+		r := candidate.inset(16)
+		if !fits(r) {
 			continue
 		}
-		near := r.contains(anchor)
-		area := int64(r.width()) * int64(r.height())
-		if (near && !hasAnchor) || (near == hasAnchor && area > bestArea) {
+		x := int64(max(r.L-anchor.X, anchor.X-r.R, 0))
+		y := int64(max(r.T-anchor.Y, anchor.Y-r.B, 0))
+		distance := x*x + y*y
+		size := int64(r.width()) * int64(r.height())
+		if distance < bestDistance || distance == bestDistance && size > bestArea {
 			best = r
-			bestArea = area
-			hasAnchor = near
+			bestDistance = distance
+			bestArea = size
 		}
-	}
-	if !best.valid() {
-		return canRect{}
 	}
 	return best
 }
@@ -647,7 +684,7 @@ func (c *canvas) safeRoom(anchor canPoint) canRect {
 // Find the nearest free position on a small grid centred on the original pin.
 // The first root keeps the exact anchor. Further roots move only when needed.
 func canPlacePin(base, room canRect, used []canRect) canRect {
-	const gap int32 = 12 // Two six-pixel proximity areas meet without overlapping.
+	const gap int32 = 16 // Two eight-pixel proximity areas meet without overlapping.
 	free := func(candidate canRect) bool {
 		for _, occupied := range used {
 			if candidate.L < occupied.R+gap && candidate.R+gap > occupied.L && candidate.T < occupied.B+gap && candidate.B+gap > occupied.T {
@@ -689,10 +726,24 @@ func canPlacePin(base, room canRect, used []canRect) canRect {
 	// entry and the bounded pin, as the existing Mac layout does.
 	return base
 }
+func (c *canvas) feedbackTime() time.Time {
+	if !c.qaNow.IsZero() {
+		return c.qaNow
+	}
+	return time.Now()
+}
+func (c *canvas) previewOpen() bool {
+	if c.preview == 0 {
+		return false
+	}
+	visible, _, _ := canVisible.Call(c.preview)
+	return visible != 0
+}
 func (c *canvas) layoutPins(p canPoint) {
-	now := time.Now()
+	now := c.feedbackTime()
 	live := map[int]bool{}
 	hover := 0
+	nearest := int64(math.MaxInt64)
 	used := []canRect{}
 	comments := make([]map[string]any, 0, len(c.marks))
 	for _, m := range c.marks {
@@ -718,8 +769,13 @@ func (c *canvas) layoutPins(p canPoint) {
 		}
 		canFrame(h, rect)
 		canInvalidate.Call(h, 0, 0)
-		if (canRect{rect.L - 6, rect.T - 6, rect.R + 6, rect.B + 6}).contains(p) {
-			hover = id
+		if rect.inset(-8).contains(p) {
+			x, y := int64(rect.L+rect.width()/2-p.X), int64(rect.T+rect.height()/2-p.Y)
+			distance := x*x + y*y
+			if distance < nearest {
+				hover = id
+				nearest = distance
+			}
 		}
 	}
 	for id, h := range c.pins {
@@ -728,22 +784,37 @@ func (c *canvas) layoutPins(p canPoint) {
 			delete(c.pins, id)
 		}
 	}
-	if c.hovered != 0 && c.previewFrame.contains(p) {
+	open := c.previewOpen()
+	if c.hovered != 0 && open && c.previewFrame.inset(-4).contains(p) {
 		hover = c.hovered
 	}
-	if hover != c.hovered {
-		previous := c.hovered
-		c.hovered = hover
-		c.hoverSince = now
-		if previous != 0 {
-			c.warmUntil = now.Add(300 * time.Millisecond)
-		}
-	}
 	if hover == 0 {
+		if open && c.hovered != 0 {
+			if c.hoverLeft.IsZero() {
+				c.hoverLeft = now
+			}
+			if now.Sub(c.hoverLeft) < 250*time.Millisecond {
+				return
+			}
+			c.lastPreviewID = c.hovered
+			c.warmUntil = now.Add(400 * time.Millisecond)
+		}
 		canHide(c.preview)
+		c.hovered = 0
+		c.hoverLeft = time.Time{}
+		c.previewFrame = canRect{}
 		return
 	}
-	if now.Sub(c.hoverSince) < 350*time.Millisecond && now.After(c.warmUntil) {
+	c.hoverLeft = time.Time{}
+	if hover != c.hovered {
+		warm := open || hover != c.lastPreviewID && now.Before(c.warmUntil)
+		c.hovered = hover
+		c.hoverSince = now
+		if warm {
+			c.hoverSince = now.Add(-400 * time.Millisecond)
+		}
+	}
+	if now.Sub(c.hoverSince) < 220*time.Millisecond {
 		return
 	}
 	var comment map[string]any
@@ -761,7 +832,11 @@ func (c *canvas) layoutPins(p canPoint) {
 	}
 	canWindows[c.preview] = canWindow{c, "preview", hover}
 	pin := canWindowRect(c.pins[hover])
-	room := c.safeRoom(canPoint{pin.L + 4, pin.B - 4})
+	minimumHeight := int32(144)
+	if canNumber(comment, "replyCount") > 0 {
+		minimumHeight = 168
+	}
+	room := c.safeRoom(canPoint{pin.L + 4, pin.B - 4}, 96, minimumHeight)
 	if !room.valid() {
 		canHide(c.preview)
 		return
@@ -774,10 +849,8 @@ func (c *canvas) layoutPins(p canPoint) {
 	// Grow from the same lower-left corner. Near an edge, shift the full card
 	// inside the calibrated canvas while keeping the pin visible at its anchor.
 	target := canInside(canRect{pin.L + 4, pin.B - 4 - height, pin.L + 4 + width, pin.B - 4}, room)
-	elapsed := now.Sub(c.hoverSince.Add(350*time.Millisecond)).Seconds() / 0.18
-	if now.Before(c.warmUntil) {
-		elapsed = 1
-	}
+	elapsed := now.Sub(c.hoverSince.Add(220*time.Millisecond)).Seconds() / 0.18
+
 	elapsed = math.Max(0, math.Min(1, elapsed))
 	ease := 1 - math.Pow(1-elapsed, 3)
 	actual := target

@@ -144,3 +144,70 @@ func TestCanvasCoincidentCommentRootsStayReachable(t *testing.T) {
 		c.close()
 	}
 }
+
+func TestCanvasPreviewChoosesViableSideAwayFromPanel(t *testing.T) {
+	paper := canRect{0, 0, 600, 400}
+	panel := canRect{80, 0, 400, 400}
+	room := canSafeRoom(paper, paper, &panel, canPoint{70, 80}, 96, 168)
+	if !room.valid() || room.width() < 96 || room.height() < 168 {
+		t.Fatalf("no usable preview area: %#v", room)
+	}
+	if room.L < panel.R+16 {
+		t.Fatalf("preview chose the narrow anchor strip or overlapped panel: %#v", room)
+	}
+	screen := canRect{0, 0, 520, 360}
+	clipped := canSafeRoom(paper, screen, nil, canPoint{590, 390}, 96, 168)
+	if clipped.R > screen.R-16 || clipped.B > screen.B-16 {
+		t.Fatalf("preview escaped screen work area: %#v", clipped)
+	}
+}
+
+func TestCanvasPinProximityHoldAndCrossingGrace(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	c := newCanvas(nil, nil, nil)
+	defer c.close()
+	c.rect = canRect{-20000, -20000, -19360, -19520}
+	c.marks = []map[string]any{{"id": 12, "kind": "comment", "x": .5, "y": .5, "name": "林青", "body": "核对标题", "replyCount": 1}}
+	begin := time.Now()
+	c.qaNow = begin
+	// Approach from seven pixels outside the native pin, inside its eight-pixel halo.
+	near := canPoint{c.rect.L + c.rect.width()/2 - 4 - 7, c.rect.T + c.rect.height()/2 - 16}
+	c.layoutPins(near)
+	if c.hovered != 12 || c.previewOpen() {
+		t.Fatal("approach did not start a cold hover hold")
+	}
+	c.qaNow = begin.Add(219 * time.Millisecond)
+	c.layoutPins(near)
+	if c.previewOpen() {
+		t.Fatal("preview opened before the 220ms hold")
+	}
+	c.qaNow = begin.Add(221 * time.Millisecond)
+	c.layoutPins(near)
+	if !c.previewOpen() {
+		t.Fatal("preview did not open after the 220ms hold")
+	}
+	card := canPoint{c.previewFrame.L + 20, c.previewFrame.T + 80}
+	away := canPoint{c.rect.L + 2, c.rect.B - 2}
+	c.qaNow = begin.Add(300 * time.Millisecond)
+	c.layoutPins(away)
+	c.qaNow = begin.Add(549 * time.Millisecond)
+	c.layoutPins(away)
+	if !c.previewOpen() {
+		t.Fatal("preview closed inside the 250ms crossing grace")
+	}
+	c.qaNow = begin.Add(550 * time.Millisecond)
+	c.layoutPins(card)
+	c.qaNow = begin.Add(900 * time.Millisecond)
+	c.layoutPins(card)
+	if !c.previewOpen() || !c.hoverLeft.IsZero() {
+		t.Fatal("entering the card failed to cancel pending close")
+	}
+	c.qaNow = begin.Add(1000 * time.Millisecond)
+	c.layoutPins(away)
+	c.qaNow = begin.Add(1251 * time.Millisecond)
+	c.layoutPins(away)
+	if c.previewOpen() || c.hovered != 0 {
+		t.Fatal("preview did not close after leaving for 250ms")
+	}
+}
