@@ -89,6 +89,12 @@ func TestNativePanelParityControlsAndDiscussionReadState(t *testing.T) {
 	for _, width := range []int32{310, 350, 424} {
 		ui32.NewProc("SetWindowPos").Call(h, 0, 0, 0, signed(dpi(width+16)), signed(dpi(610)), 0x16)
 		ui.render(true)
+		var countBox, alignBox uiRect
+		ui32.NewProc("GetWindowRect").Call(ui.controls[onlineCountID], addr(&countBox))
+		ui32.NewProc("GetWindowRect").Call(ui.controls[alignID], addr(&alignBox))
+		if countBox.R > alignBox.L {
+			t.Fatalf("members overlap alignment at %d", width)
+		}
 		for _, id := range []int{historyID, roomMenuID, inviteID, onlineCountID, alignID, sendID} {
 			if ui.controls[id] == 0 {
 				t.Fatalf("missing native control %d", id)

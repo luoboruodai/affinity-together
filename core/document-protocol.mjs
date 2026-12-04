@@ -20,6 +20,8 @@ export function documentInfo(value) {
       typeof value.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.sha256) ||
       typeof value.name !== "string" || !value.name.trim() || value.name.length > 160)
     throw Error("房间文档信息无效，单个文件最多支持 64 MiB");
-  return {name:value.name, size:value.size, sha256:value.sha256};
+  if (value.spread !== undefined && (!Number.isSafeInteger(value.spread) || value.spread < 0))
+    throw Error("房间文档跨页无效");
+  return {name:value.name, size:value.size, sha256:value.sha256, ...(value.spread ? {spread:value.spread} : {})};
 }
 export const documentRoute = /^\/rooms\/([\w-]{24})\/document$/;

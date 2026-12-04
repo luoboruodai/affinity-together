@@ -32,7 +32,7 @@ async function finishRecording(process,directory,component){
  if(process.exitCode===null){await Promise.race([new Promise(resolve=>process.once('exit',resolve)),delay(4000)]);if(process.exitCode===null)process.kill()}
  const file=path.join(directory,'capture-summary.json');
  if(!fs.existsSync(file)){captureLimits.push({name:component+' recording',message:'Recorder produced no capture summary'});return}
- const summary=JSON.parse(fs.readFileSync(file).subarray(4).toString('utf8'));
+ const summary=JSON.parse(fs.readFileSync(file,'utf8'));
  const frames=fs.readFileSync(path.join(directory,'frames.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
  const span=frames.length>1?frames.at(-1).seconds-frames[0].seconds:0;
  recordings.push({component,...summary,frameSpanSeconds:span,gapsFile:path.basename(directory)+'/gaps.jsonl'});

@@ -123,7 +123,7 @@ export function createHost({ url, requestTimeout = 15000 } = {}) {
         return execute({action:'exportDocument', path, documentId, guard:binding.raw.guard});
       });
     },
-    openDocument(path) {
+    openDocument(path, spread = 0) {
       return enqueue(async () => {
         const file = await open(path,'r');
         try {
@@ -133,7 +133,7 @@ export function createHost({ url, requestTimeout = 15000 } = {}) {
             throw error('INVALID_DOCUMENT', '收到的文件不是 Affinity 原生文档');
         } finally { await file.close(); }
         await connect();
-        return execute({action:'openDocument',path});
+        return execute({action:'openDocument',path,spread});
       });
     },
     snapshot(options = {}) {

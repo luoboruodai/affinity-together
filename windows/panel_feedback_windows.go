@@ -150,10 +150,23 @@ func (p *panel) roomMenu() {
 }
 func (p *panel) historyRows() {
 	h := p.controls[historyListID]
+	top := int(send(h, 0x18e, 0, 0))
+	anchor := 0
+	if top >= 0 && top < len(p.historyIDs) {
+		anchor = p.historyIDs[top]
+	}
+	p.historyIDs = nil
 	send(h, 0xb, 0, 0)
 	send(h, 0x184, 0, 0)
 	for _, n := range p.inbox.history {
+		p.historyIDs = append(p.historyIDs, n.id)
 		send(h, 0x180, 0, addr(ptr(n.author+"　"+n.body)))
+	}
+	for i, id := range p.historyIDs {
+		if id == anchor {
+			send(h, 0x197, uintptr(i), 0)
+			break
+		}
 	}
 	send(h, 0xb, 1, 0)
 	invalidate(h)

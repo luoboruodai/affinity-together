@@ -31,7 +31,7 @@ export async function exportCopy(host,snap,signal) {
     if (!size || size>maxDocumentBytes) throw Error("协作文档须在 64 MiB 以内");
     const hash = createHash("sha256");
     for await (const block of createReadStream(copy.file,{signal})) hash.update(block);
-    return {...copy,document:documentInfo({size,sha256:hash.digest("hex"),name:path.basename(copy.file)})};
+    return {...copy,document:documentInfo({size,spread:snap.spreadIndex,sha256:hash.digest("hex"),name:path.basename(copy.file)})};
   } catch(error) {
     await copy.remove();
     if (/PERMISSION_DENIED|NOT_ALLOWED/.test(error.message)) throw Error("请在 Affinity 设置中允许脚本访问桌面文件，然后重试");
@@ -70,7 +70,7 @@ export async function receiveCopy(host,endpoint,raw,signal,onOpen) {
     signal.throwIfAborted();
     onOpen();
     opening = true;
-    return await host.openDocument(copy.file);
+    return await host.openDocument(copy.file,info.spread ?? 0);
   } catch(error) {
     // Once Affinity may have opened the file, preserve its on-disk backing.
     if (!opening) await copy.remove();

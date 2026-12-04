@@ -62,6 +62,13 @@ function run(request) {
       const doc = Document.load(request.path);
       if (!doc || !Document.current || String(doc.sessionUuid) !== String(Document.current.sessionUuid))
         fail('OPEN_DOCUMENT_FAILED', '请在 Affinity 中切换到刚收到的房间文档');
+      const target = doc.spreads.toArray()[request.spread];
+      if (!target) fail('OPEN_DOCUMENT_FAILED', '房间文档缺少房主正在编辑的跨页');
+      if (!target.isSameNode(doc.currentSpread)) {
+        const { DocumentCommand } = require('/commands.js');
+        doc.executeCommand(DocumentCommand.createSetCurrentSpread(target), false);
+        if (!target.isSameNode(doc.currentSpread)) fail('OPEN_DOCUMENT_FAILED', '请切换到房主的跨页后重试');
+      }
       console.log(marker + JSON.stringify({ok:true,value:String(doc.sessionUuid)}));
       return;
     }

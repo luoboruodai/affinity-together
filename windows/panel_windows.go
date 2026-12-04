@@ -92,6 +92,7 @@ type panel struct {
 	arrivals                                                         map[int]time.Time
 	viewports                                                        map[string]discussionViewport
 	historyOpen                                                      bool
+	historyIDs                                                       []int
 	noticeStarted                                                    time.Time
 	listOriginal                                                     uintptr
 	suppress                                                         bool
@@ -165,6 +166,7 @@ func (p *panel) init() {
 	p.viewports = map[string]discussionViewport{}
 	p.failedReactions = map[string]map[string]any{}
 	send(p.controls[titleID], 0x30, headingFont, 1)
+	send(p.controls[onlineCountID], 0x30, smallFont, 1)
 	p.cvs = newCanvas(p.bridge.send, func(id int) {
 		p.openThread(id)
 		ui32.NewProc("ShowWindow").Call(p.h, 9)
@@ -398,7 +400,7 @@ func (p *panel) layoutPresence() {
 	show(p.controls[membersID], width > 0)
 	move(p.controls[inviteID], gap+width, top, dpi(36), dpi(40))
 	show(p.controls[inviteID], true)
-	move(p.controls[onlineCountID], gap+width+dpi(36), top+dpi(9), dpi(66), dpi(25))
+	move(p.controls[onlineCountID], gap+width+dpi(36), top+dpi(9), dpi(54), dpi(25))
 	show(p.controls[onlineCountID], true)
 	p.presenceWidth = width
 }
@@ -455,6 +457,7 @@ func (p *panel) update(m map[string]any) {
 			visibleRoot = p.thread
 		}
 		snapshot := p.inbox.initialized
+		historyCount := len(p.inbox.history)
 		p.inbox.receive(incoming, p.me, visibleRoot)
 		if snapshot {
 			known := map[int]bool{}
@@ -469,7 +472,7 @@ func (p *panel) update(m map[string]any) {
 		}
 		p.entries = incoming
 		p.noteRead()
-		if p.historyOpen {
+		if p.historyOpen && len(p.inbox.history) != historyCount {
 			p.historyRows()
 		}
 		p.feed = objs(m["feed"])
@@ -552,6 +555,7 @@ func (p *panel) update(m map[string]any) {
 		p.viewports = map[string]discussionViewport{}
 		p.arrivals = map[int]time.Time{}
 		p.historyOpen = false
+		p.historyIDs = nil
 		p.peers = nil
 		p.entries = nil
 		p.feed = nil
@@ -725,6 +729,7 @@ func (p *panel) render(force bool) {
 		loc(titleID, gap, dpi(20), full, dpi(38))
 		p.text(titleID, "Together")
 		send(p.controls[titleID], 0x30, headingFont, 1)
+		send(p.controls[onlineCountID], 0x30, smallFont, 1)
 		loc(joinID, gap, dpi(78), dpi(84), dpi(32))
 		loc(createID, gap+dpi(92), dpi(78), dpi(84), dpi(32))
 		loc(nameLabel, gap, dpi(128), full, dpi(24))
@@ -757,7 +762,7 @@ func (p *panel) render(force bool) {
 		loc(historyID, w-gap-dpi(60), dpi(14), dpi(28), dpi(28))
 		loc(roomMenuID, w-gap-dpi(28), dpi(14), dpi(28), dpi(28))
 		p.layoutPresence()
-		loc(alignID, w-gap-dpi(96), dpi(48), dpi(96), dpi(32))
+		loc(alignID, w-gap-dpi(84), dpi(48), dpi(84), dpi(32))
 		if p.thread > 0 {
 			rootLabel := "评论"
 			for _, e := range p.entries {
@@ -845,6 +850,10 @@ func (p *panel) refreshList(force bool) {
 	}
 	h := p.controls[listID]
 	oldTop := int(send(h, 0x18e, 0, 0))
+	oldAnchor := 0
+	if oldTop >= 0 && oldTop < len(p.display) {
+		oldAnchor = num(p.display[oldTop], "id")
+	}
 	sel := int(int32(send(h, 0x188, 0, 0)))
 	selID := 0
 	if sel >= 0 && sel < len(p.display) {
@@ -879,7 +888,14 @@ func (p *panel) refreshList(force bool) {
 			}
 		} else {
 			oldTop = 0
-			atEnd = false
+			atEnd = p.thread > 0 || p.tab == "chat"
+		}
+	} else if !atEnd && oldAnchor > 0 {
+		for i, e := range view {
+			if num(e, "id") == oldAnchor {
+				oldTop = i
+				break
+			}
 		}
 	}
 	if atEnd && len(view) > 0 {
