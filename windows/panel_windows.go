@@ -1,0 +1,974 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"os"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+// Set by build.mjs from the release Info.plist.
+var roomOrigin string
+var waitProfile = "entry"
+var appVersion = "0.3.1"
+
+const (
+	titleID = 100 + iota
+	joinID
+	createID
+	nameLabel
+	nameID
+	tokenLabel
+	tokenID
+	submitID
+	statusID
+	cancelID
+	membersID
+	inviteID
+	alignID
+	commentsID
+	chatID
+	activityID
+	listID
+	draftID
+	sendID
+	leaveID
+	backID
+	markID
+	reactionID
+	retryID
+)
+
+type postIntent struct {
+	req, key, text string
+	msg            map[string]any
+}
+type panel struct {
+	h                                                                uintptr
+	controls                                                         map[int]uintptr
+	bridge                                                           coreBridge
+	cvs                                                              *canvas
+	ready, joined, joining, busy, leaving, owner, closed, recovering bool
+	me, token, title, status, issue, stage, tab, notice              string
+	thread                                                           int
+	point                                                            map[string]any
+	peers, entries, feed, display                                    []map[string]any
+	selected                                                         []any
+	drafts                                                           map[string]string
+	failures                                                         map[string]*postIntent
+	errors                                                           map[string]string
+	pending                                                          *postIntent
+	reactions                                                        map[string]map[string]any
+	reactionFail                                                     map[string]any
+	wait, noticeUntil, recoveryStart, sentAt                         time.Time
+	lastStatus, lastView                                             string
+	suppress                                                         bool
+	reduceMotion                                                     bool
+}
+
+var ui = panel{joining: true, tab: "comments", controls: map[int]uintptr{}, drafts: map[string]string{}, failures: map[string]*postIntent{}, errors: map[string]string{}, reactions: map[string]map[string]any{}}
+
+func str(m map[string]any, k string) string { v, _ := m[k].(string); return stripNul(v) }
+func num(m map[string]any, k string) int    { v, _ := m[k].(float64); return int(v) }
+func yes(m map[string]any, k string) bool   { v, _ := m[k].(bool); return v }
+func objs(v any) []map[string]any {
+	list, _ := v.([]any)
+	r := make([]map[string]any, 0, len(list))
+	for _, e := range list {
+		if o, ok := e.(map[string]any); ok {
+			r = append(r, o)
+		}
+	}
+	return r
+}
+func newID() string {
+	var b [16]byte
+	if _, e := rand.Read(b[:]); e != nil {
+		panic(e)
+	}
+	return hex.EncodeToString(b[:])
+}
+func (p *panel) add(id int, cls, txt string, style uint32) {
+	h, _, _ := createWnd.Call(0, addr(ptr(cls)), addr(ptr(txt)), uintptr(0x40000000|style), 0, 0, 0, 0, p.h, uintptr(id), appInstance, 0)
+	p.controls[id] = h
+	send(h, 0x30, panelFont, 1)
+}
+func (p *panel) init() {
+	p.wait = time.Now()
+	p.readMotionPreference()
+	for _, c := range []struct {
+		id   int
+		name string
+	}{{joinID, "加入房间"}, {createID, "创建房间"}, {submitID, "加入房间"}, {cancelID, "取消"}, {inviteID, "＋"}, {alignID, "对齐画布"}, {commentsID, "评论"}, {chatID, "发言"}, {activityID, "动态"}, {sendID, "发送"}, {leaveID, "离开房间"}, {backID, "返回"}, {markID, "画布选点"}, {reactionID, "表情"}, {retryID, "重试"}} {
+		p.add(c.id, "BUTTON", c.name, 0x1000b)
+	}
+	for _, c := range []struct {
+		id int
+		t  string
+	}{{titleID, "Together"}, {nameLabel, "你的名字"}, {tokenLabel, "邀请令牌"}, {statusID, ""}, {membersID, ""}} {
+		p.add(c.id, "STATIC", c.t, 0x80)
+	}
+	for _, id := range []int{nameID, tokenID, draftID} {
+		p.add(id, "EDIT", "", 0x10080)
+		send(p.controls[id], 0xc5, map[int]uintptr{nameID: 32, tokenID: 2048, draftID: 1200}[id], 0)
+		send(p.controls[id], 0xd3, 3, uintptr(dpi(8))|uintptr(dpi(8))<<16)
+	}
+	setText(p.controls[nameID], os.Getenv("USERNAME"))
+	setText(p.controls[tokenLabel], "房间令牌")
+	p.add(listID, "LISTBOX", "", 0x200000|0x10000|0x1|0x20|0x40|0x100)
+	send(p.controls[titleID], 0x30, headingFont, 1)
+	p.cvs = newCanvas(p.bridge.send, func(id int) {
+		p.openThread(id)
+		ui32.NewProc("ShowWindow").Call(p.h, 9)
+		ui32.NewProc("SetForegroundWindow").Call(p.h)
+	}, func(x, y float64) {
+		p.tab = "comments"
+		p.thread = 0
+		p.point = map[string]any{"x": x, "y": y}
+		p.switchDraft()
+		p.render(true)
+	})
+	p.cvs.setPanelWindow(p.h)
+	p.bridge.window = p.h
+	if e := p.bridge.start(); e != nil {
+		p.issue = "无法启动协作服务。请完整解压 Together 后重新打开。"
+	}
+	p.render(true)
+	ui32.NewProc("SetTimer").Call(p.h, 1, 40, 0)
+}
+func (p *panel) readMotionPreference() {
+	var animations uint32
+	ok, _, _ := ui32.NewProc("SystemParametersInfoW").Call(0x1042, 0, addr(&animations), 0)
+	p.reduceMotion = ok != 0 && animations == 0
+}
+func (p *panel) key() string {
+	if p.thread > 0 {
+		return fmt.Sprintf("thread-%d", p.thread)
+	}
+	return p.tab
+}
+func (p *panel) switchDraft() {
+	p.suppress = true
+	setText(p.controls[draftID], p.drafts[p.key()])
+	p.suppress = false
+}
+func (p *panel) tell(t string) { p.notice = t; p.noticeUntil = time.Now().Add(3 * time.Second) }
+func (p *panel) openThread(id int) {
+	for _, e := range p.entries {
+		if num(e, "id") == id {
+			p.thread = id
+			if str(e, "kind") == "chat" {
+				p.tab = "chat"
+			} else {
+				p.tab = "comments"
+			}
+			p.cvs.activeThread(id)
+			p.switchDraft()
+			p.render(true)
+			return
+		}
+	}
+}
+func (p *panel) post() {
+	key := p.key()
+	text := strings.TrimSpace(getText(p.controls[draftID]))
+	if !p.joined || p.pending != nil || p.closed || p.leaving || text == "" {
+		return
+	}
+	kind := "chat"
+	if p.thread > 0 {
+		kind = "reply"
+	} else if p.tab == "comments" {
+		kind = "comment"
+		if len(p.selected) == 0 && p.point == nil {
+			p.issue = "请在 Affinity 选中图层，或先在画布选点"
+			p.refresh()
+			return
+		}
+	}
+	old := p.failures[key]
+	if old == nil || old.text != text {
+		req := newID()
+		m := map[string]any{"op": "say", "kind": kind, "text": text, "requestId": req}
+		if p.thread > 0 {
+			m["target"] = p.thread
+		}
+		if kind == "comment" && p.point != nil {
+			m["at"] = p.point
+		}
+		old = &postIntent{req, key, text, m}
+	}
+	p.pending = old
+	p.sentAt = time.Now()
+	p.issue = ""
+	p.bridge.send(old.msg)
+	p.refresh()
+}
+func (p *panel) action(id int) {
+	switch id {
+	case joinID, createID:
+		if p.busy {
+			return
+		}
+		p.joining = id == joinID
+		p.issue = ""
+		p.render(true)
+	case submitID:
+		name := strings.TrimSpace(getText(p.controls[nameID]))
+		token := strings.TrimSpace(getText(p.controls[tokenID]))
+		if !p.ready || p.busy || name == "" || p.joining && token == "" {
+			return
+		}
+		mode := "create"
+		if p.joining {
+			mode = "join"
+		}
+		p.wait = time.Now()
+		p.stage = "正在准备房间"
+		p.busy = true
+		p.issue = ""
+		p.bridge.send(map[string]any{"op": "start", "mode": mode, "name": name, "transport": "relay", "relayURL": roomOrigin, "token": token})
+		p.render(false)
+	case cancelID:
+		if p.busy {
+			p.bridge.send(map[string]any{"op": "cancel"})
+		}
+	case inviteID:
+		if clipboard(p.h, p.token) {
+			p.tell("已复制房间令牌")
+		}
+	case alignID:
+		if !p.closed {
+			p.cvs.calibrate()
+		}
+	case commentsID, chatID, activityID, backID:
+		p.thread = 0
+		p.cvs.activeThread(0)
+		if id != backID {
+			p.tab = map[int]string{commentsID: "comments", chatID: "chat", activityID: "activity"}[id]
+		}
+		p.issue = ""
+		p.switchDraft()
+		p.render(true)
+	case sendID:
+		p.post()
+	case markID:
+		p.cvs.placeComment()
+	case listID:
+		i := int(int32(send(p.controls[listID], 0x188, 0, 0)))
+		if i >= 0 && i < len(p.display) && p.thread == 0 && p.tab != "activity" {
+			p.openThread(num(p.display[i], "id"))
+		}
+	case reactionID:
+		p.emojiMenu()
+	case retryID:
+		if p.errors[p.key()] != "" {
+			p.post()
+		} else if p.reactionFail != nil {
+			m := p.reactionFail
+			p.reactionFail = nil
+			p.reactions[str(m, "requestId")] = m
+			p.bridge.send(m)
+			p.issue = ""
+		} else if p.status != "" && !p.recovering {
+			p.recovering = true
+			p.recoveryStart = time.Now()
+			p.bridge.send(map[string]any{"op": "resume"})
+		}
+	case leaveID:
+		if !p.leaving && p.confirmExit() {
+			p.leaving = true
+			p.wait = time.Now()
+			p.bridge.send(map[string]any{"op": "leave"})
+			p.refresh()
+		}
+	}
+	p.refresh()
+}
+func (p *panel) confirmExit() bool {
+	if !p.owner || len(p.peers) < 2 || p.closed {
+		return true
+	}
+	v, _, _ := ui32.NewProc("MessageBoxW").Call(p.h, addr(ptr("其他成员仍在协作。结束房间后，此邀请令牌将失效。")), addr(ptr("结束房间？")), 0x124)
+	return v == 6
+}
+func (p *panel) emojiMenu() {
+	if p.closed || p.leaving {
+		return
+	}
+	h, _, _ := ui32.NewProc("CreatePopupMenu").Call()
+	defer ui32.NewProc("DestroyMenu").Call(h)
+	em := []string{"👍", "❤️", "🎉", "👀", "✅"}
+	for i, e := range em {
+		ui32.NewProc("AppendMenuW").Call(h, 0, uintptr(i+1), addr(ptr(e)))
+	}
+	var r uiRect
+	ui32.NewProc("GetWindowRect").Call(p.controls[reactionID], addr(&r))
+	v, _, _ := ui32.NewProc("TrackPopupMenu").Call(h, 0x120, signed(r.L), signed(r.T), 0, p.h, 0)
+	if v == 0 || int(v) > len(em) {
+		return
+	}
+	target := p.thread
+	if i := int(int32(send(p.controls[listID], 0x188, 0, 0))); i >= 0 && i < len(p.display) {
+		target = num(p.display[i], "id")
+	}
+	req := newID()
+	m := map[string]any{"op": "say", "kind": "reaction", "text": em[v-1], "requestId": req}
+	if target > 0 {
+		m["target"] = target
+	}
+	p.reactions[req] = m
+	p.bridge.send(m)
+}
+func (p *panel) update(m map[string]any) {
+	typ := str(m, "type")
+	switch typ {
+	case "ready":
+		p.ready = true
+	case "progress":
+		op := str(m, "operation")
+		if op == "start" && p.busy {
+			p.stage = str(m, "stage")
+		}
+		if op == "resume" {
+			p.recovering = yes(m, "active")
+		}
+		if op == "sync" && waitProfile == "full" {
+			if yes(m, "active") {
+				p.stage = str(m, "message")
+			} else {
+				p.stage = ""
+			}
+		}
+	case "cancelled":
+		p.busy = false
+		p.issue = ""
+		p.stage = ""
+	case "joined":
+		p.joined = true
+		p.busy = false
+		p.leaving = false
+		p.closed = false
+		p.owner = yes(m, "ownsRoom")
+		p.title = str(m, "title")
+		p.token = str(m, "token")
+		p.me = str(m, "id")
+		p.issue = ""
+		p.stage = ""
+		p.cvs.update(m)
+		p.render(true)
+	case "state":
+		p.peers = objs(m["peers"])
+		p.entries = objs(m["entries"])
+		p.feed = objs(m["feed"])
+		p.selected, _ = m["selection"].([]any)
+		p.status = str(m, "paused")
+		if p.status == "" {
+			p.status = str(m, "status")
+		}
+		p.closed = yes(m, "roomClosed")
+		p.cvs.update(m)
+		p.refreshList(false)
+	case "sent":
+		id := str(m, "requestId")
+		if item := p.pending; item != nil && item.req == id {
+			delete(p.failures, item.key)
+			delete(p.errors, item.key)
+			if strings.TrimSpace(p.drafts[item.key]) == item.text {
+				delete(p.drafts, item.key)
+				if p.key() == item.key {
+					p.switchDraft()
+				}
+			}
+			if item.key == "comments" {
+				p.point = nil
+			}
+			p.pending = nil
+			if waitProfile == "full" {
+				p.tell("已发送")
+			}
+		}
+		delete(p.reactions, id)
+	case "resumed":
+		p.recovering = false
+		p.issue = ""
+	case "error":
+		msg := str(m, "message")
+		id := str(m, "requestId")
+		if p.pending != nil && id == p.pending.req {
+			p.failures[p.pending.key] = p.pending
+			p.errors[p.pending.key] = msg
+			p.pending = nil
+		} else {
+			p.issue = msg
+			if r := p.reactions[id]; r != nil {
+				p.reactionFail = r
+				delete(p.reactions, id)
+			}
+		}
+		p.busy = false
+		p.recovering = false
+		p.leaving = false
+	case "left", "stopped":
+		p.cvs.close()
+		p.joined = false
+		p.busy = false
+		p.leaving = false
+		p.recovering = false
+		p.joining = true
+		p.owner = false
+		p.closed = false
+		p.thread = 0
+		p.point = nil
+		p.pending = nil
+		p.reactionFail = nil
+		p.tab = "comments"
+		p.issue = ""
+		p.stage = ""
+		p.notice = ""
+		p.token = ""
+		p.peers = nil
+		p.entries = nil
+		p.feed = nil
+		p.display = nil
+		p.status = ""
+		p.drafts = map[string]string{}
+		p.errors = map[string]string{}
+		p.failures = map[string]*postIntent{}
+		p.reactions = map[string]map[string]any{}
+		setText(p.controls[tokenID], "")
+		p.switchDraft()
+		if typ == "stopped" {
+			p.ready = false
+			p.issue = "本地协作服务已退出，请重新打开 Together"
+		}
+		p.render(true)
+	}
+	p.refresh()
+}
+func (p *panel) waitText() string {
+	age := time.Since(p.wait)
+	if !p.joined {
+		if p.issue != "" {
+			return p.issue
+		}
+		if p.busy && age >= time.Second {
+			s := map[string]string{"readingDocument": "正在读取 Affinity 文档", "creatingRoom": "正在创建房间", "joiningRoom": "正在核对文档并加入房间"}[p.stage]
+			if s == "" {
+				s = "正在连接房间"
+			}
+			if age >= 10*time.Second {
+				s += "，仍可取消"
+			}
+			return s
+		}
+		if !p.ready && age >= 300*time.Millisecond {
+			return "正在启动本地协作服务"
+		}
+		return ""
+	}
+	if p.leaving && waitProfile == "full" {
+		if p.owner {
+			return "正在结束房间"
+		}
+		return "正在离开房间"
+	}
+	if s := p.errors[p.key()]; s != "" {
+		return s
+	}
+	if p.issue != "" {
+		return p.issue
+	}
+	if p.recovering {
+		return "正在检查文档与房间连接"
+	}
+	if p.status != "" {
+		return p.status
+	}
+	if p.closed {
+		return "房间已结束，请重新加入"
+	}
+	if time.Now().Before(p.noticeUntil) {
+		return p.notice
+	}
+	if waitProfile == "full" && p.stage != "" {
+		return p.stage
+	}
+	if p.tab == "comments" && p.thread == 0 {
+		if p.point != nil {
+			return "已标记画布位置"
+		}
+		if len(p.selected) > 0 {
+			return fmt.Sprint(p.selected[0])
+		}
+		return "选择图层，或在画布选点"
+	}
+	return ""
+}
+func (p *panel) refresh() {
+	status := p.waitText()
+	if status != p.lastStatus {
+		setText(p.controls[statusID], status)
+		p.lastStatus = status
+	}
+	if p.joined {
+		names := []string{}
+		for _, m := range p.peers {
+			names = append(names, str(m, "name"))
+		}
+		p.text(membersID, fmt.Sprintf("%d 人在线　%s", len(names), strings.Join(names, "、")))
+		hint, ok := p.cvs.status()
+		aligned := "对齐画布"
+		if ok {
+			aligned = "已对齐"
+		}
+		if !ok && strings.HasPrefix(hint, "请打开 Windows") && p.issue == "" {
+			p.issue = hint
+		}
+		if p.leaving && waitProfile != "full" {
+			aligned = "正在离开"
+		}
+		p.text(alignID, aligned)
+		active := !p.closed && !p.leaving
+		enabled(p.controls[sendID], active && p.pending == nil && strings.TrimSpace(getText(p.controls[draftID])) != "" && (p.tab != "comments" || p.thread > 0 || len(p.selected) > 0 || p.point != nil))
+		enabled(p.controls[reactionID], active && len(p.reactions) == 0)
+		enabled(p.controls[leaveID], !p.leaving)
+		show(p.controls[retryID], p.errors[p.key()] != "" || p.reactionFail != nil || p.status != "" && !p.closed)
+	} else {
+		enabled(p.controls[submitID], p.ready && !p.busy && strings.TrimSpace(getText(p.controls[nameID])) != "" && (!p.joining || strings.TrimSpace(getText(p.controls[tokenID])) != ""))
+		show(p.controls[cancelID], p.busy)
+		if p.busy {
+			invalidate(p.controls[submitID])
+		}
+	}
+}
+func (p *panel) text(id int, v string) {
+	h := p.controls[id]
+	if getText(h) != v {
+		setText(h, v)
+	}
+}
+func (p *panel) render(force bool) {
+	if p.controls[submitID] == 0 {
+		return
+	}
+	c := client(p.h)
+	w, h := c.R, c.B
+	gap := dpi(16)
+	full := w - 2*gap
+	loc := func(id int, x, y, width, height int32) {
+		move(p.controls[id], x, y, width, height)
+		show(p.controls[id], true)
+	}
+	for id, win := range p.controls {
+		if id != statusID {
+			show(win, false)
+		}
+	}
+	if !p.joined {
+		loc(titleID, gap, dpi(18), full, dpi(38))
+		p.text(titleID, "Together")
+		loc(joinID, gap, dpi(78), dpi(84), dpi(32))
+		loc(createID, gap+dpi(92), dpi(78), dpi(84), dpi(32))
+		loc(nameLabel, gap, dpi(128), full, dpi(24))
+		loc(nameID, gap, dpi(153), full, dpi(33))
+		y := dpi(206)
+		if p.joining {
+			loc(tokenLabel, gap, y, full, dpi(24))
+			loc(tokenID, gap, y+dpi(25), full, dpi(33))
+			y += dpi(80)
+		}
+		if p.joining {
+			p.text(submitID, "加入房间")
+		} else {
+			p.text(submitID, "创建房间")
+		}
+		loc(submitID, gap, y, full, dpi(36))
+		loc(statusID, gap, y+dpi(44), full-dpi(68), dpi(52))
+		move(p.controls[cancelID], w-gap-dpi(60), y+dpi(40), dpi(60), dpi(30))
+	} else {
+		p.text(titleID, p.title)
+		loc(titleID, gap, dpi(14), full-dpi(80), dpi(31))
+		loc(leaveID, w-gap-dpi(78), dpi(14), dpi(78), dpi(28))
+		loc(membersID, gap, dpi(54), full-dpi(136), dpi(25))
+		loc(inviteID, w-gap-dpi(133), dpi(48), dpi(32), dpi(32))
+		loc(alignID, w-gap-dpi(96), dpi(48), dpi(96), dpi(32))
+		if p.thread > 0 {
+			p.text(backID, "‹ 返回讨论")
+			loc(backID, gap, dpi(94), dpi(100), dpi(32))
+		} else {
+			for i, id := range []int{commentsID, chatID, activityID} {
+				loc(id, gap+int32(i)*dpi(70), dpi(94), dpi(61), dpi(32))
+			}
+		}
+		bottom := dpi(90)
+		if p.tab == "activity" {
+			bottom = dpi(45)
+		}
+		loc(listID, gap, dpi(138), full, h-dpi(138)-bottom)
+		loc(statusID, gap, h-bottom+dpi(4), full-dpi(80), dpi(32))
+		move(p.controls[retryID], w-gap-dpi(70), h-bottom, dpi(70), dpi(28))
+		if p.tab != "activity" {
+			y := h - dpi(44)
+			button := dpi(58)
+			extra := dpi(48)
+			id := reactionID
+			if p.tab == "comments" && p.thread == 0 {
+				id = markID
+				extra = dpi(72)
+			}
+			loc(draftID, gap, y, full-button-extra-dpi(12), dpi(32))
+			loc(id, w-gap-button-extra-dpi(4), y, extra, dpi(32))
+			loc(sendID, w-gap-button, y, button, dpi(32))
+		}
+		p.refreshList(force)
+	}
+	p.refresh()
+	invalidate(p.h)
+}
+
+func (p *panel) rowText(e map[string]any) string {
+	t := str(e, "body")
+	if n := num(e, "replyCount"); n > 0 && p.thread == 0 {
+		t += fmt.Sprintf("   %d 条回复", n)
+	}
+	for _, r := range objs(e["reactions"]) {
+		t += fmt.Sprintf("   %s %d", str(r, "emoji"), num(r, "count"))
+	}
+	return t
+}
+func (p *panel) refreshList(force bool) {
+	if !p.joined {
+		return
+	}
+	view := []map[string]any{}
+	src := p.entries
+	if p.tab == "activity" {
+		src = p.feed
+	}
+	var key strings.Builder
+	fmt.Fprintf(&key, "%s/%d/", p.tab, p.thread)
+	for _, e := range src {
+		kind := str(e, "kind")
+		match := p.thread > 0 && (num(e, "id") == p.thread || kind == "reply" && num(e, "rootId") == p.thread) || p.thread == 0 && (p.tab == "activity" && kind == "event" || p.tab == "chat" && kind == "chat" || p.tab == "comments" && kind == "comment")
+		if match {
+			view = append(view, e)
+			fmt.Fprintf(&key, "%d:%s\n", num(e, "id"), p.rowText(e))
+		}
+	}
+	if !force && key.String() == p.lastView {
+		return
+	}
+	h := p.controls[listID]
+	oldTop := int(send(h, 0x18e, 0, 0))
+	sel := int(int32(send(h, 0x188, 0, 0)))
+	selID := 0
+	if sel >= 0 && sel < len(p.display) {
+		selID = num(p.display[sel], "id")
+	}
+	atEnd := true
+	if len(p.display) > 0 {
+		var last uiRect
+		if int32(send(h, 0x198, uintptr(len(p.display)-1), addr(&last))) != -1 {
+			atEnd = last.B <= client(h).B+dpi(4)
+		}
+	}
+	send(h, 0xb, 0, 0)
+	p.lastView = key.String()
+	p.display = view
+	send(h, 0x184, 0, 0)
+	for i, e := range view {
+		send(h, 0x180, 0, addr(ptr(str(e, "name")+"　"+p.rowText(e))))
+		if num(e, "id") == selID {
+			send(h, 0x186, uintptr(i), 0)
+		}
+	}
+	if !force && atEnd && len(view) > 0 {
+		top := len(view) - 1
+		height := client(h).B
+		for top > 0 {
+			height -= int32(send(h, 0x1a1, uintptr(top), 0))
+			if height < int32(send(h, 0x1a1, uintptr(top-1), 0)) {
+				break
+			}
+			top--
+		}
+		send(h, 0x197, uintptr(top), 0)
+	} else if !force && oldTop >= 0 {
+		send(h, 0x197, uintptr(oldTop), 0)
+	}
+	send(h, 0xb, 1, 0)
+	invalidate(h)
+}
+func (p *panel) rowSize(dc uintptr, width int32, e map[string]any) (int32, int32) {
+	maxWidth := width - dpi(26)
+	if p.tab == "chat" {
+		maxWidth = width * 4 / 5
+	}
+	r := uiRect{R: maxWidth - dpi(20)}
+	label(dc, p.rowText(e), &r, panelFont, ink, 0x10|0x400)
+	bh := r.B + dpi(13)
+	if bh < dpi(34) {
+		bh = dpi(34)
+	}
+	bw := r.R + dpi(20)
+	if bw > maxWidth {
+		bw = maxWidth
+	}
+	return bw, bh
+}
+func (p *panel) drawItem(d *uiDraw) {
+	r := d.Box
+	dc := d.DC
+	id := int(d.ID)
+	if id == listID {
+		fill(dc, r, bg)
+		if int(d.Item) >= len(p.display) {
+			return
+		}
+		e := p.display[d.Item]
+		own := str(e, "authorId") == p.me && p.tab == "chat"
+		bw, bh := p.rowSize(dc, r.R-r.L, e)
+		x := r.L + dpi(3)
+		if own {
+			x = r.R - bw - dpi(3)
+		}
+		rr := uiRect{x, r.T + dpi(4), r.R - dpi(3), r.T + dpi(24)}
+		flags := uint32(0x24)
+		if own {
+			rr.L = r.L
+			flags |= 2
+		}
+		name := str(e, "name")
+		if t, ok := e["time"].(float64); ok {
+			name += "   " + time.UnixMilli(int64(t)).Local().Format("15:04")
+		}
+		label(dc, name, &rr, smallFont, muted, flags)
+		bubble := uiRect{x, r.T + dpi(26), x + bw, r.T + dpi(26) + bh}
+		clr := fieldBg
+		if own {
+			clr = rgb(29, 119, 106)
+		}
+		if d.State&1 != 0 {
+			clr = rgb(55, 77, 75)
+		}
+		rounded(dc, bubble, clr, dpi(10))
+		bubble.L += dpi(10)
+		bubble.R -= dpi(10)
+		bubble.T += dpi(5)
+		label(dc, p.rowText(e), &bubble, panelFont, ink, 0x10)
+		return
+	}
+	fill(dc, r, bg)
+	active := id == submitID || id == sendID
+	sel := id == joinID && p.joining || id == createID && !p.joining || p.thread == 0 && (id == chatID && p.tab == "chat" || id == commentsID && p.tab == "comments" || id == activityID && p.tab == "activity")
+	clr, fg := bg, muted
+	if active {
+		clr = accent
+		fg = bg
+		if d.State&4 != 0 && !p.busy {
+			clr = fieldBg
+			fg = muted
+		}
+	} else if id == inviteID || id == retryID || d.State&1 != 0 {
+		clr = fieldBg
+		fg = ink
+	}
+	if sel {
+		fg = ink
+	}
+	radius := dpi(7)
+	if id == inviteID || active {
+		radius = (r.B - r.T) / 2
+	}
+	rounded(dc, r, clr, radius)
+	rr := r
+	value := getText(d.Window)
+	var spin bool
+	if id == submitID && p.busy {
+		age := time.Since(p.wait)
+		spin = age >= 300*time.Millisecond && age < time.Second
+	}
+	if id == sendID && p.pending != nil && time.Since(p.sentAt) >= 300*time.Millisecond {
+		if waitProfile == "full" {
+			value = "发送中"
+		} else {
+			spin = true
+		}
+	}
+	label(dc, value, &rr, panelFont, fg, 0x25)
+	if spin {
+		angle := -math.Pi / 2
+		if !p.reduceMotion {
+			angle += float64(time.Now().UnixMilli()%900) * (2 * math.Pi / 900)
+		}
+		drawWaitArc(dc, r.R-dpi(16), (r.T+r.B)/2, angle, fg)
+	}
+	if sel {
+		fill(dc, uiRect{r.L + dpi(9), r.B - dpi(2), r.R - dpi(9), r.B}, accent)
+	}
+	if d.State&0x10 != 0 {
+		ui32.NewProc("DrawFocusRect").Call(dc, addr(&r))
+	}
+}
+func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
+	switch msg {
+	case 0x1a: // WM_SETTINGCHANGE
+		ui.readMotionPreference()
+	case 0x24: // window minimum in physical pixels
+		mm := (*[10]int32)(unsafe.Pointer(l))
+		mm[6] = dpi(336)
+		mm[7] = dpi(496)
+		return 0
+	case 5:
+		if ui.controls[submitID] != 0 {
+			ui.render(true)
+		}
+		return 0
+	case 0x111:
+		id, code := int(w&65535), int(w>>16)
+		if id == draftID || id == tokenID || id == nameID {
+			if code == 0x300 && ui.cvs != nil && !ui.suppress {
+				if id == draftID {
+					ui.drafts[ui.key()] = getText(ui.controls[id])
+				}
+				if !ui.joined {
+					ui.issue = ""
+				}
+				ui.refresh()
+			}
+			return 0
+		}
+		if id == listID {
+			if code == 2 {
+				ui.action(id)
+			}
+			return 0
+		}
+		if code == 0 && id >= titleID && id <= retryID {
+			ui.action(id)
+			return 0
+		}
+	case 0x8001:
+		for _, m := range ui.bridge.drain() {
+			ui.update(m)
+		}
+		return 0
+	case 0x113:
+		if ui.cvs != nil {
+			ui.cvs.tick()
+			ui.refresh()
+			if ui.pending != nil {
+				invalidate(ui.controls[sendID])
+			}
+		}
+		return 0
+	case 0x2b:
+		ui.drawItem((*uiDraw)(unsafe.Pointer(l)))
+		return 1
+	case 0x2c:
+		item := (*uiMeasure)(unsafe.Pointer(l))
+		if item.ID == listID {
+			item.Height = uint32(dpi(64))
+			if int(item.Item) < len(ui.display) {
+				lh := ui.controls[listID]
+				dc, _, _ := ui32.NewProc("GetDC").Call(lh)
+				_, bh := ui.rowSize(dc, client(lh).R, ui.display[item.Item])
+				ui32.NewProc("ReleaseDC").Call(lh, dc)
+				item.Height = uint32(bh + dpi(32))
+			}
+			return 1
+		}
+	case 0x138, 0x133, 0x134:
+		color := bg
+		if msg == 0x133 {
+			color = fieldBg
+		}
+		gdi.NewProc("SetBkColor").Call(w, uintptr(color))
+		gdi.NewProc("SetTextColor").Call(w, uintptr(ink))
+		return brush(color)
+	case 0x10:
+		if ui.joined && !ui.confirmExit() {
+			return 0
+		}
+		ui32.NewProc("DestroyWindow").Call(h)
+		return 0
+	case 2:
+		ui32.NewProc("KillTimer").Call(h, 1)
+		if ui.cvs != nil {
+			ui.cvs.close()
+		}
+		ui32.NewProc("PostQuitMessage").Call(0)
+		return 0
+	}
+	v, _, _ := ui32.NewProc("DefWindowProcW").Call(h, uintptr(msg), w, l)
+	return v
+}
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--version" {
+		fmt.Printf("Affinity Together %s (%s)\n", appVersion, waitProfile)
+		return
+	}
+	runtime.LockOSThread()
+	ui32.NewProc("SetProcessDPIAware").Call()
+	dc, _, _ := ui32.NewProc("GetDC").Call(0)
+	v, _, _ := gdi.NewProc("GetDeviceCaps").Call(dc, 88)
+	ui32.NewProc("ReleaseDC").Call(0, dc)
+	if v >= 96 && v <= 480 {
+		unitScale = int32(v)
+	}
+	appInstance, _, _ = kernel.NewProc("GetModuleHandleW").Call(0)
+	cursor, _, _ := ui32.NewProc("LoadCursorW").Call(0, 32512)
+	wc := uiClass{Proc: syscall.NewCallback(panelProc), Instance: appInstance, Cursor: cursor, Background: brush(bg), Name: ptr("AffinityTogetherPanel")}
+	wc.Size = uint32(unsafe.Sizeof(wc))
+	ui32.NewProc("RegisterClassExW").Call(addr(&wc))
+	panelFont = makeFont(14, 400)
+	smallFont = makeFont(12, 400)
+	headingFont = makeFont(21, 600)
+	ui.h, _, _ = createWnd.Call(0x8, addr(wc.Name), addr(ptr("Affinity Together")), 0xcf0000, 0x80000000, 0x80000000, signed(dpi(386)), signed(dpi(640)), 0, 0, appInstance, 0)
+	if ui.h == 0 {
+		return
+	}
+	dark := int32(1)
+	dwm := syscall.NewLazyDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
+	if dwm.Find() == nil {
+		dwm.Call(ui.h, 20, addr(&dark), 4)
+	}
+	ui.init()
+	show(ui.h, true)
+	ui32.NewProc("UpdateWindow").Call(ui.h)
+	var m uiMsg
+	for {
+		v, _, _ := ui32.NewProc("GetMessageW").Call(addr(&m), 0, 0, 0)
+		if int32(v) <= 0 {
+			break
+		}
+		if m.ID == 0x100 && m.W == 13 {
+			f, _, _ := ui32.NewProc("GetFocus").Call()
+			if f == ui.controls[draftID] {
+				ui.action(sendID)
+				continue
+			}
+			if f == ui.controls[nameID] || f == ui.controls[tokenID] {
+				ui.action(submitID)
+				continue
+			}
+			if f == ui.controls[listID] {
+				ui.action(listID)
+				continue
+			}
+		}
+		is, _, _ := ui32.NewProc("IsDialogMessageW").Call(ui.h, addr(&m))
+		if is == 0 {
+			ui32.NewProc("TranslateMessage").Call(addr(&m))
+			ui32.NewProc("DispatchMessageW").Call(addr(&m))
+		}
+	}
+	ui.bridge.stop()
+}

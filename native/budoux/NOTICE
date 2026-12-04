@@ -1,0 +1,3 @@
+BudouX 0.10.5 — Copyright Google LLC, Apache License 2.0.
+https://github.com/google/budoux
+zh-hans.json and zh-hant.json are the unmodified Chinese phrase-break models from the official Python distribution. ChinesePhraseBreaks.swift adapts the model scoring routine for AppKit UTF-16 text ranges.

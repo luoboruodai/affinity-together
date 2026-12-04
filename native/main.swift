@@ -1,0 +1,146 @@
+import AppKit
+import SwiftUI
+
+final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+  let bridge = Bridge()
+  var window: NSPanel!, menuItem: NSStatusItem!, observer: NSObjectProtocol?
+  #if TOGETHER_TUNING
+  var tuner: NSPanel?
+  @objc func tuneMotion() {
+    if tuner == nil {
+      let p = NSPanel(contentRect: .init(x: 0, y: 0, width: 380, height: 300), styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
+      p.title = "Together 动效调试"; p.isReleasedWhenClosed = false
+      p.contentView = NSHostingView(rootView: MotionEditor()); p.center()
+      tuner = p
+    }
+    tuner?.makeKeyAndOrderFront(nil)
+  }
+  #endif
+  var follow = true, userHidden = false
+  var anchor: CGRect?, alignmentTimer: Timer?
+  func applicationDidFinishLaunching(_ n: Notification) {
+    NSApp.setActivationPolicy(.accessory)
+    window = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 350, height: 570),
+      styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel],
+      backing: .buffered, defer: false)
+    bridge.overlay.panelExclusion = { [weak self] in guard let w = self?.window, w.isVisible else { return nil }; return w.frame }
+    window.title = "Affinity Together"
+    window.appearance = NSAppearance(named: .darkAqua)
+    bridge.revealPanel = { [weak self] in self?.show() }
+    bridge.confirmRoomExit = { [weak self] action, reply in
+      guard let self else { reply(false); return }
+      self.askToEndRoom(action, reply: reply)
+    }
+    window.delegate = self
+    window.isReleasedWhenClosed = false
+    window.isFloatingPanel = true
+    window.hidesOnDeactivate = false
+    window.becomesKeyOnlyIfNeeded = true
+    window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    let panelContent = NSHostingView(rootView: PanelView(model: bridge))
+    panelContent.sizingOptions = []
+    window.contentView = panelContent
+    window.setContentSize(NSSize(width: 350, height: 570))
+    bridge.discussionIsVisible = { [weak self] in self?.window.isVisible == true }
+    window.minSize = NSSize(width: 310, height: 450)
+    if let f = NSScreen.main?.visibleFrame {
+      window.setFrameTopLeftPoint(NSPoint(x: f.maxX - 355, y: f.maxY - 95))
+    }
+    window.setFrameAutosaveName("AffinityTogetherPanel")
+    menuItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    menuItem.button?.image = NSImage(
+      systemSymbolName: "cursorarrow.motionlines", accessibilityDescription: "Affinity Together")
+    let menu = NSMenu()
+    menu.addItem(withTitle: "显示协作面板", action: #selector(show), keyEquivalent: "")
+    let pin = menu.addItem(
+      withTitle: "贴靠 Affinity 窗口", action: #selector(toggleFollow(_:)), keyEquivalent: "")
+    pin.state = .on
+    #if TOGETHER_TUNING
+    menu.addItem(withTitle: "动效调试", action: #selector(tuneMotion), keyEquivalent: "")
+    #endif
+    menu.addItem(withTitle: "退出 Together", action: #selector(quit), keyEquivalent: "q")
+    for item in menu.items { item.target = self }
+    menuItem.menu = menu
+    observer = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+    ) { [weak self] n in
+      guard let self,
+        let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+      else { return }
+      if app.bundleIdentifier == affinityID {
+        if !self.userHidden && !self.window.isMiniaturized {
+          self.window.orderFrontRegardless()
+          self.bridge.noteRead()
+        }
+      } else if app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+        self.window.orderOut(nil)
+      }
+    }
+    show()
+    bridge.launch()
+    alignmentTimer = Timer.scheduledTimer(withTimeInterval: 0.55, repeats: true) { [weak self] _ in
+      self?.followHost()
+    }
+  }
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    show()
+    return true
+  }
+  func applicationDidBecomeActive(_ notification: Notification) {
+    if window != nil && !userHidden { window.orderFrontRegardless(); bridge.noteRead() }
+  }
+  @objc func show() {
+    userHidden = false
+    NSApp.activate(ignoringOtherApps: true)
+    window.makeKeyAndOrderFront(nil)
+    bridge.noteRead()
+  }
+  func windowWillClose(_ notification: Notification) { userHidden = true }
+  @objc func toggleFollow(_ item: NSMenuItem) {
+    follow.toggle()
+    item.state = follow ? .on : .off
+    anchor = nil
+    followHost()
+  }
+  func followHost() {
+    guard follow, window.isVisible, !userHidden,
+      NSWorkspace.shared.frontmostApplication?.bundleIdentifier == affinityID,
+      let cg = bridge.overlay.nativeFrame, cg != anchor, let primary = NSScreen.screens.first
+    else { return }
+    anchor = cg
+    let host = CGRect(
+      x: cg.minX, y: primary.frame.height - cg.maxY, width: cg.width, height: cg.height)
+    let screen =
+      NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: host.midX, y: host.midY)) })
+      ?? primary
+    let safe = screen.visibleFrame
+    window.setFrameTopLeftPoint(
+      CGPoint(
+        x: max(safe.minX, min(safe.maxX - window.frame.width, host.maxX - window.frame.width - 12)),
+        y: min(safe.maxY, max(safe.minY + window.frame.height, host.maxY - 62))))
+  }
+  @objc func quit() { NSApp.terminate(nil) }
+  private func askToEndRoom(_ action: RoomExit, reply: @escaping (Bool) -> Void) {
+    guard window.attachedSheet == nil else { reply(false); return }
+    show()
+    let session = bridge.me
+    let alert = action.alert(title: bridge.title, otherMembers: bridge.otherMemberCount)
+    alert.beginSheetModal(for: window) { [weak self] response in
+      reply(response == .alertSecondButtonReturn && self?.bridge.me == session)
+    }
+  }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard bridge.needsRoomExitConfirmation else { return .terminateNow }
+    guard window.attachedSheet == nil else { return .terminateCancel }
+    askToEndRoom(.quit) { approved in sender.reply(toApplicationShouldTerminate: approved) }
+    return .terminateLater
+  }
+  func applicationWillTerminate(_ n: Notification) { bridge.stop() }
+}
+let app = NSApplication.shared
+let delegate = Delegate()
+app.delegate = delegate
+app.run()

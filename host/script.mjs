@@ -1,0 +1,106 @@
+// Fixed, application-owned scripts. Only validated JSON data is interpolated.
+function run(request) {
+  const { Document } = require('/document.js');
+  const { Transform } = require('/geometry.js');
+  const marker = 'AFFINITY_TOGETHER_RESULT ';
+  const fail = (code, message) => { const e = Error(message); e.code = code; throw e; };
+  const box = b => {
+    const result = { x: b.x, y: b.y, width: b.width, height: b.height };
+    if (!Object.values(result).every(Number.isFinite)) fail('UNSUPPORTED_GEOMETRY', 'Non-finite layer bounds');
+    return result;
+  };
+  function capture() {
+    const doc = Document.current;
+    if (!doc) return { documentId: null, title: '', layers: [], selected: [], revision: null, spreadIndex: null };
+    const spread = doc.currentSpread;
+    const spreads = doc.spreads.toArray();
+    const spreadIndex = spreads.findIndex(s => s.isSameNode(spread));
+    if (spreadIndex < 0) fail('UNSUPPORTED_DOCUMENT', 'Current spread is unavailable');
+    const selectedNodes = doc.selection.items.toArray().map(item => item.node);
+    const nodes = [], layers = [], selected = [];
+    function visit(parent, path) {
+      parent.children.toArray().forEach((node, index) => {
+        if (layers.length >= 2000) fail('DOCUMENT_TOO_LARGE', 'Current spread exceeds 2000 layers');
+        const childPath = [...path, index], key = childPath.join('.');
+        const type = node[Symbol.toStringTag] || 'Node';
+        const geometry = box(node.getSpreadBaseBox(false));
+        const locked = node.isEditable === false || node.isLocalEditable === false;
+        // Artboards, groups, containers, filters and masks are not translated.
+        // Only ordinary top-level leaf objects receive geometry writes.
+        const childNodes = node.children.toArray();
+        const canMove = !locked && childPath.length === 1 && childNodes.length === 0 &&
+          ['ShapeNode', 'PolyCurveNode', 'ArtTextNode', 'FrameTextNode', 'ImageNode', 'RasterNode'].includes(type);
+        const layer = { key, path: childPath, parentKey: path.length ? path.join('.') : null,
+          name: String(node.userDescription || node.description || node.defaultDescriptionForDisplay || type),
+          ...geometry, visible: Boolean(node.isVisible), locked, type,
+          depth: path.length, childCount: childNodes.length,
+          supportedChanges: locked ? [] : ['name', 'visible', ...(canMove ? ['x', 'y'] : [])] };
+        layers.push(layer); nodes.push(node);
+        if (selectedNodes.some(selected => selected.isSameNode(node))) selected.push(key);
+        visit(node, childPath);
+      });
+    }
+    visit(spread, []);
+    const value = { documentId: String(doc.sessionUuid), title: String(doc.title || doc.name || ''),
+      layers, selected, revision: doc.history.position, spreadIndex,
+      bounds: box(spread.getSpreadExtents({ includeSpread: true, includeChildren: false, includeBleed: false })),
+      coordinateSpace: 'spread-points', dpi: doc.dpi };
+    // Selection/title do not affect the bound targets. Every layer, the history
+    // position and spread are checked again inside the mutation script.
+    const guard = JSON.stringify({ documentId: value.documentId, spreadIndex,
+      revision: value.revision, bounds: value.bounds, layers });
+    return { ...value, guard, nodes, doc };
+  }
+  function clean(c) { const { nodes, doc, ...value } = c; return value; }
+  try {
+    let c = capture();
+    if (request.action === 'apply') {
+      if (!c.doc || c.documentId !== request.documentId) fail('DOCUMENT_CHANGED', 'The bound document is no longer current');
+      if (c.guard !== request.guard) fail('STALE_SNAPSHOT', 'The document changed; refresh before applying');
+      const index = c.layers.findIndex(layer => layer.key === request.key);
+      if (index < 0) fail('LAYER_CHANGED', 'The bound layer is unavailable');
+      const before = c.layers[index], node = c.nodes[index];
+      if (before.locked) fail('LAYER_LOCKED', 'The layer is locked or not editable');
+      for (const [key, expected] of Object.entries(request.expected)) {
+        if (before[key] !== expected) fail('EXPECTED_MISMATCH', 'Expected layer property changed: ' + key);
+      }
+      for (const key of Object.keys(request.changes)) {
+        if (!before.supportedChanges.includes(key)) fail('UNSUPPORTED_CHANGE', 'Unsupported change for this layer: ' + key);
+      }
+      const start = c.doc.history.position;
+      try {
+        if ('name' in request.changes) c.doc.setLayerDescription(request.changes.name, node.selfSelection, false);
+        if ('visible' in request.changes) c.doc.setVisible(request.changes.visible, node.selfSelection, false);
+        if ('x' in request.changes || 'y' in request.changes) {
+          const dx = (request.changes.x ?? before.x) - before.x;
+          const dy = (request.changes.y ?? before.y) - before.y;
+          c.doc.applyTransform(Transform.createTranslate(dx, dy), node.selfSelection, { forcePixelAlignment: false }, false);
+        }
+        const fresh = capture();
+        if (fresh.documentId !== c.documentId || fresh.spreadIndex !== c.spreadIndex) fail('DOCUMENT_CHANGED', 'Document switched during apply');
+        const after = fresh.layers.find(layer => layer.key === request.key);
+        for (const [key, wanted] of Object.entries(request.changes)) {
+          const actual = after?.[key];
+          if (typeof wanted === 'number' ? Math.abs(actual - wanted) > 0.0001 || !Number.isFinite(actual) : actual !== wanted) {
+            fail('VERIFY_FAILED', 'Affinity did not apply property: ' + key);
+          }
+        }
+        c = fresh;
+      } catch (error) {
+        // Only commands issued by this synchronous script are undone.
+        while (c.doc.history.position > start) {
+          const at = c.doc.history.position;
+          c.doc.undo();
+          if (c.doc.history.position >= at) fail('ROLLBACK_FAILED', 'Could not roll back this apply');
+        }
+        throw error;
+      }
+    }
+    console.log(marker + JSON.stringify({ ok: true, value: clean(c) }));
+  } catch (error) {
+    console.log(marker + JSON.stringify({ ok: false, code: error.code || 'HOST_ERROR', error: String(error.message || error) }));
+  }
+}
+export function scriptFor(request) {
+  return `(${run.toString()})(${JSON.stringify(request)});`;
+}

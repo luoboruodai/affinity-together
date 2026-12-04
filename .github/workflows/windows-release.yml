@@ -1,0 +1,63 @@
+name: Windows release
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - windows/**
+      - core/**
+      - host/**
+      - native/Info.plist
+      - package.json
+      - examples/**
+      - tests/**
+      - .github/workflows/windows-release.yml
+permissions:
+  contents: read
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GO111MODULE: 'off'
+      CGO_ENABLED: '0'
+      TOGETHER_RELEASE_PROFILE: entry
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Download verified official bundled runtime
+        run: ./windows/ci.ps1 -Stage runtime
+      - name: Test shared room and host protocol
+        run: |
+          node --version
+          node --test tests/*.test.mjs 2>&1 | Tee-Object -FilePath build/windows-evidence/protocol-tests.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Protocol tests failed' }
+      - name: Execute native Windows canvas tests
+        run: |
+          go test -v -count=1 -timeout=120s ./windows 2>&1 | Tee-Object -FilePath build/windows-evidence/native-tests.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows tests failed' }
+      - name: Build release and per-user installer
+        run: ./windows/ci.ps1 -Stage build
+      - name: Install, exercise installed GUI, upgrade, uninstall
+        run: ./windows/ci.ps1 -Stage smoke
+      - name: Upload installer, portable build and evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Affinity-Together-0.3.1-Windows-x64
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            build/windows-release/*
+            build/windows-evidence/**

@@ -1,0 +1,374 @@
+//go:build windows
+
+// A CI probe for the installed executable's actual Win32 controls.
+package main
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"os"
+	"runtime"
+	"strconv"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+var u = syscall.NewLazyDLL("user32.dll")
+var g = syscall.NewLazyDLL("gdi32.dll")
+
+func proc(name string) *syscall.LazyProc { return u.NewProc(name) }
+func ptr(s string) uintptr               { p, _ := syscall.UTF16PtrFromString(s); return uintptr(unsafe.Pointer(p)) }
+func address[T any](v *T) uintptr        { return uintptr(unsafe.Pointer(v)) }
+func number(s string) uintptr            { n, _ := strconv.ParseUint(s, 10, 64); return uintptr(n) }
+
+type point struct{ X, Y int32 }
+type rect struct{ L, T, R, B int32 }
+
+func text(h uintptr) string {
+	buf := make([]uint16, 8192)
+	proc("SendMessageW").Call(h, 13, uintptr(len(buf)), address(&buf[0]))
+	return syscall.UTF16ToString(buf)
+}
+func window(pid uint32) uintptr {
+	var found uintptr
+	cb := syscall.NewCallback(func(h, l uintptr) uintptr {
+		var id uint32
+		proc("GetWindowThreadProcessId").Call(h, address(&id))
+		name := make([]uint16, 128)
+		proc("GetClassNameW").Call(h, address(&name[0]), uintptr(len(name)))
+		if id == pid && (syscall.UTF16ToString(name) == "AffinityTogetherPanel" || syscall.UTF16ToString(name) == "TogetherCIMockAffinity") {
+			found = h
+			return 0
+		}
+		return 1
+	})
+	proc("EnumWindows").Call(cb, 0)
+	return found
+}
+func send(h uintptr, msg uint32, w, l uintptr) uintptr {
+	v, _, _ := proc("SendMessageW").Call(h, uintptr(msg), w, l)
+	return v
+}
+func screenshot(h uintptr, dest string, desktop bool) error {
+	var r rect
+	proc("GetClientRect").Call(h, address(&r))
+	w, hg := r.R, r.B
+	if desktop {
+		proc("GetWindowRect").Call(h, address(&r))
+		w, hg = r.R-r.L, r.B-r.T
+	}
+	if w < 2 || hg < 2 {
+		return fmt.Errorf("empty window")
+	}
+	dc, _, _ := g.NewProc("CreateCompatibleDC").Call(0)
+	info := struct {
+		Size               uint32
+		W, H               int32
+		Planes, Bits       uint16
+		Compression, Bytes uint32
+		X, Y               int32
+		Used, Important    uint32
+	}{Size: 40, W: w, H: hg, Planes: 1, Bits: 32}
+	var pixels unsafe.Pointer
+	bitmap, _, _ := g.NewProc("CreateDIBSection").Call(dc, address(&info), 0, address(&pixels), 0, 0)
+	if bitmap == 0 || pixels == nil {
+		return fmt.Errorf("DIB unavailable")
+	}
+	old, _, _ := g.NewProc("SelectObject").Call(dc, bitmap)
+	defer func() {
+		g.NewProc("SelectObject").Call(dc, old)
+		g.NewProc("DeleteObject").Call(bitmap)
+		g.NewProc("DeleteDC").Call(dc)
+	}()
+	if desktop {
+		source, _, _ := proc("GetDC").Call(0)
+		g.NewProc("BitBlt").Call(dc, 0, 0, uintptr(w), uintptr(hg), source, uintptr(r.L), uintptr(r.T), 0x40cc0020)
+		proc("ReleaseDC").Call(0, source)
+	} else {
+		proc("PrintWindow").Call(h, dc, 3)
+	}
+	g.NewProc("GdiFlush").Call()
+	bytes := make([]byte, int(w*hg*4))
+	copy(bytes, unsafe.Slice((*byte)(pixels), len(bytes)))
+	varied := false
+	for i := 4; i < len(bytes); i += 4 {
+		if bytes[i] != bytes[0] || bytes[i+1] != bytes[1] || bytes[i+2] != bytes[2] {
+			varied = true
+			break
+		}
+	}
+	if !varied {
+		return fmt.Errorf("PrintWindow returned uniform pixels")
+	}
+	header := make([]byte, 54)
+	header[0] = 'B'
+	header[1] = 'M'
+	binary.LittleEndian.PutUint32(header[2:], uint32(len(bytes)+54))
+	binary.LittleEndian.PutUint32(header[10:], 54)
+	binary.LittleEndian.PutUint32(header[14:], 40)
+	binary.LittleEndian.PutUint32(header[18:], uint32(w))
+	binary.LittleEndian.PutUint32(header[22:], uint32(hg))
+	binary.LittleEndian.PutUint16(header[26:], 1)
+	binary.LittleEndian.PutUint16(header[28:], 32)
+	return os.WriteFile(dest, append(header, bytes...), 0644)
+}
+func main() {
+	runtime.LockOSThread()
+	proc("SetProcessDPIAware").Call()
+	if len(os.Args) < 3 {
+		os.Exit(2)
+	}
+	op := os.Args[1]
+	if op == "host" {
+		runHost(os.Args[2])
+		return
+	}
+	pid := uint32(number(os.Args[2]))
+	h := window(pid)
+	if h == 0 {
+		os.Exit(4)
+	}
+	if op == "dump" {
+		rows := []map[string]any{}
+		for id := 100; id <= 123; id++ {
+			child, _, _ := proc("GetDlgItem").Call(h, uintptr(id))
+			if child == 0 {
+				continue
+			}
+			visible, _, _ := proc("IsWindowVisible").Call(child)
+			enabled, _, _ := proc("IsWindowEnabled").Call(child)
+			var r rect
+			proc("GetWindowRect").Call(child, address(&r))
+			rows = append(rows, map[string]any{"id": id, "visible": visible != 0, "enabled": enabled != 0, "text": text(child), "rect": r})
+		}
+		json.NewEncoder(os.Stdout).Encode(rows)
+		return
+	}
+	if op == "capture" || op == "desktop" {
+		if e := screenshot(h, os.Args[3], op == "desktop"); e != nil {
+			fmt.Fprintln(os.Stderr, e)
+			os.Exit(5)
+		}
+		return
+	}
+	if op == "record" {
+		dir := os.Args[3]
+		os.MkdirAll(dir, 0755)
+		start := time.Now()
+		count := 0
+		file, _ := os.Create(dir + "/frames.jsonl")
+		defer file.Close()
+		for count < 1600 {
+			if _, err := os.Stat(dir + "/stop"); err == nil {
+				break
+			}
+			dest := fmt.Sprintf("%s/%05d.bmp", dir, count)
+			if err := screenshot(h, dest, false); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				break
+			}
+			json.NewEncoder(file).Encode(map[string]any{"frame": count, "seconds": time.Since(start).Seconds()})
+			count++
+			time.Sleep(time.Until(start.Add(time.Duration(count) * 125 * time.Millisecond)))
+		}
+		fmt.Printf("frames %d\n", count)
+		return
+	}
+	if op == "paper" {
+		p := point{40, 90}
+		proc("ClientToScreen").Call(h, address(&p))
+		json.NewEncoder(os.Stdout).Encode(rect{p.X, p.Y, p.X + 640, p.Y + 480})
+		return
+	}
+	if op == "focus" {
+		proc("SetForegroundWindow").Call(h)
+		return
+	}
+	if op == "hide" {
+		proc("ShowWindow").Call(h, 0)
+		return
+	}
+	if op == "show" {
+		proc("ShowWindow").Call(h, 8)
+		return
+	}
+	if op == "mouse" {
+		var area rect
+		proc("GetWindowRect").Call(h, address(&area))
+		x, y := int32(number(os.Args[3])), int32(number(os.Args[4]))
+		if x < area.L || x >= area.R || y < area.T || y >= area.B {
+			os.Exit(9)
+		}
+		proc("SetForegroundWindow").Call(h)
+		proc("SetCursorPos").Call(uintptr(x), uintptr(y))
+		proc("mouse_event").Call(2, 0, 0, 0, 0)
+		time.Sleep(110 * time.Millisecond)
+		proc("mouse_event").Call(4, 0, 0, 0, 0)
+		time.Sleep(110 * time.Millisecond)
+		return
+	}
+	if op == "copy" {
+		opened, _, _ := proc("OpenClipboard").Call(h)
+		if opened == 0 {
+			os.Exit(8)
+		}
+		defer proc("CloseClipboard").Call()
+		data, _, _ := proc("GetClipboardData").Call(13)
+		k := syscall.NewLazyDLL("kernel32.dll")
+		size, _, _ := k.NewProc("GlobalSize").Call(data)
+		memory, _, _ := k.NewProc("GlobalLock").Call(data)
+		if memory == 0 || size < 2 {
+			os.Exit(8)
+		}
+		defer k.NewProc("GlobalUnlock").Call(data)
+		fmt.Print(syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(memory)), int(size/2))))
+		return
+	}
+	if op == "close" {
+		proc("PostMessageW").Call(h, 16, 0, 0)
+		return
+	}
+	if len(os.Args) < 4 {
+		os.Exit(2)
+	}
+	id := number(os.Args[3])
+	child, _, _ := proc("GetDlgItem").Call(h, id)
+	if child == 0 {
+		os.Exit(6)
+	}
+	switch op {
+	case "set":
+		b, e := os.ReadFile(os.Args[4])
+		if e != nil {
+			panic(e)
+		}
+		send(child, 12, 0, ptr(string(b)))
+	case "click":
+		enabled, _, _ := proc("IsWindowEnabled").Call(child)
+		if enabled == 0 {
+			os.Exit(7)
+		}
+		send(child, 0xf5, 0, 0)
+	case "get":
+		fmt.Print(text(child))
+	case "list":
+		items := []string{}
+		n := int(send(child, 0x18b, 0, 0))
+		for i := 0; i < n; i++ {
+			buf := make([]uint16, 4096)
+			send(child, 0x189, uintptr(i), address(&buf[0]))
+			items = append(items, syscall.UTF16ToString(buf))
+		}
+		json.NewEncoder(os.Stdout).Encode(items)
+	case "select":
+		index := number(os.Args[4])
+		send(child, 0x186, index, 0)
+		send(h, 0x111, id|2<<16, child)
+	default:
+		os.Exit(2)
+	}
+}
+
+// The fixture is a separate executable named Affinity.exe in the CI directory.
+// Its title and screenshots explicitly identify the synthetic SDK document.
+var hostFile string
+var hostWindow uintptr
+var hostCallback = syscall.NewCallback(func(h uintptr, msg uint32, w, l uintptr) uintptr {
+	switch msg {
+	case 0xf:
+		ps := struct {
+			DC              uintptr
+			Erase           int32
+			Box             rect
+			Restore, Update int32
+			Reserved        [32]byte
+		}{}
+		dc, _, _ := proc("BeginPaint").Call(h, address(&ps))
+		var r rect
+		proc("GetClientRect").Call(h, address(&r))
+		paintRect(dc, r, 0x00eeeeee)
+		paper := rect{40, 90, 680, 570}
+		paintRect(dc, paper, 0x00ffffff)
+		g.NewProc("SetBkMode").Call(dc, 1)
+		g.NewProc("SetTextColor").Call(dc, 0x00202020)
+		title := rect{20, 12, 760, 70}
+		proc("DrawTextW").Call(dc, ptr("SYNTHETIC AFFINITY MCP FIXTURE - CI\nReal Affinity is not installed on this runner"), ^uintptr(0), address(&title), 0x10)
+		data, _ := os.ReadFile(hostFile)
+		var model struct {
+			Layers []struct {
+				X, Y, Width, Height float64
+				Visible             bool
+			}
+			Selected []string
+		}
+		json.Unmarshal(data, &model)
+		for i, row := range model.Layers {
+			if !row.Visible {
+				continue
+			}
+			x, y := int32(row.X*2)+40, int32(row.Y*2)+90
+			box := rect{x, y, x + int32(row.Width*2), y + int32(row.Height*2)}
+			color := uintptr(0x0069772c)
+			if i == 1 {
+				color = 0x006d7760
+			}
+			paintRect(dc, box, color)
+		}
+		proc("EndPaint").Call(h, address(&ps))
+		return 0
+	case 0x113:
+		proc("InvalidateRect").Call(h, 0, 0)
+		return 0
+	case 0x10:
+		proc("DestroyWindow").Call(h)
+		return 0
+	case 2:
+		proc("PostQuitMessage").Call(0)
+		return 0
+	}
+	v, _, _ := proc("DefWindowProcW").Call(h, uintptr(msg), w, l)
+	return v
+})
+
+func paintRect(dc uintptr, r rect, color uintptr) {
+	brush, _, _ := g.NewProc("CreateSolidBrush").Call(color)
+	proc("FillRect").Call(dc, address(&r), brush)
+	g.NewProc("DeleteObject").Call(brush)
+}
+func runHost(file string) {
+	hostFile = file
+	module, _, _ := syscall.NewLazyDLL("kernel32.dll").NewProc("GetModuleHandleW").Call(0)
+	wc := struct {
+		Size, Style                        uint32
+		Proc                               uintptr
+		ClassExtra, WindowExtra            int32
+		Instance, Icon, Cursor, Background uintptr
+		Menu, Name                         *uint16
+		SmallIcon                          uintptr
+	}{Proc: hostCallback, Instance: module}
+	name, _ := syscall.UTF16PtrFromString("TogetherCIMockAffinity")
+	wc.Name = name
+	wc.Size = uint32(unsafe.Sizeof(wc))
+	proc("RegisterClassExW").Call(address(&wc))
+	hostWindow, _, _ = proc("CreateWindowExW").Call(0, address(name), ptr("Synthetic Affinity MCP fixture - CI"), 0x10cf0000, 10, 35, 800, 660, 0, 0, module, 0)
+	proc("ShowWindow").Call(hostWindow, 5)
+	proc("SetTimer").Call(hostWindow, 1, 100, 0)
+	message := struct {
+		H       uintptr
+		ID      uint32
+		W, L    uintptr
+		Time    uint32
+		Point   point
+		Private uint32
+	}{}
+	for {
+		r, _, _ := proc("GetMessageW").Call(address(&message), 0, 0, 0)
+		if int32(r) <= 0 {
+			break
+		}
+		proc("TranslateMessage").Call(address(&message))
+		proc("DispatchMessageW").Call(address(&message))
+	}
+}

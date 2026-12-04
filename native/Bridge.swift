@@ -1,0 +1,444 @@
+import AppKit
+import SwiftUI
+
+struct Person: Identifiable, Equatable {
+  let id: String
+  let name: String
+  let color: String
+  let action: String
+}
+struct Reaction: Identifiable, Equatable {
+  let emoji: String, count: Int, mine: Bool
+  var id: String { emoji }
+}
+struct Entry: Identifiable, Equatable {
+  let id: Int, name: String, color: String, kind: String, body: String
+  let layer: String?, target: Int?, rootID: Int?, authorID: String, time: Double
+  let reactions: [Reaction]
+  init(_ row: JSONObject) {
+    id = row["id"] as? Int ?? 0
+    name = row["name"] as? String ?? ""
+    color = row["color"] as? String ?? ""
+    kind = row["kind"] as? String ?? ""
+    body = row["body"] as? String ?? ""
+    layer = row["layer"] as? String
+    target = row["target"] as? Int
+    rootID = row["rootId"] as? Int
+    authorID = row["authorId"] as? String ?? ""
+    time = row["time"] as? Double ?? 0
+    reactions = (row["reactions"] as? [JSONObject] ?? []).compactMap { r in
+      guard let emoji = r["emoji"] as? String, let count = r["count"] as? Int, count > 0 else {
+        return nil
+      }
+      return Reaction(emoji: emoji, count: count, mine: r["mine"] as? Bool ?? false)
+    }
+  }
+}
+enum RoomTab: String, CaseIterable {
+  case comments = "评论"
+  case chat = "发言"
+  case activity = "动态"
+}
+final class Bridge: ObservableObject {
+  @Published var connected = false
+  @Published var busy = false
+  private let relayURL = Bundle.main.object(forInfoDictionaryKey: "TogetherRoomService") as? String ?? ""
+  @Published var stage = ""
+  @Published var leaving = false
+  @Published var restoring = false
+  @Published var syncStage = ""
+  @Published var roomClosed = false
+  private var baselinePending = true
+  var pendingDraftKey: String? { outgoing?.key }
+  func reactionPending(_ id: Int?) -> Bool { sendingReactions.values.contains { $0.target == id } }
+  @Published var ready = false
+  @Published var title = ""
+  @Published var status = ""
+  @Published var pause = ""
+  @Published var error = ""
+  @Published var inviteError = ""
+  @Published var draftFailures: [String: String] = [:]
+  @Published var failedReactions: [ReactionFailure] = []
+  @Published var replyInbox = RoomReplies()
+  var discussionIsVisible: () -> Bool = { true }
+  @Published var alignment = "画布尚未对齐"
+  @Published var people: [Person] = []
+  @Published var entries: [Entry] = []
+  private var repliesByRoot: [Int: [Entry]] = [:]
+  @Published var selection: [String] = []
+  @Published var token = ""
+  @Published var alternatives: [String: String] = [:]
+  @Published var tab: RoomTab = .comments
+  @Published var thread: Int? { didSet { overlay.pins.activeID = thread } }
+  @Published var point: CGPoint?
+  @Published var drafts: [String: String] = [:]
+  @Published var seen: [Int: Int] = [:]
+  @Published var pending: String?
+  private var outgoing: (id: String, key: String, text: String, point: CGPoint?)?
+  private var failedDraftIDs: [String: (id: String, text: String, point: CGPoint?)] = [:]
+  @Published private var sendingReactions: [String: ReactionFailure] = [:]
+  private var initialAlignment = false
+  var revealPanel: (() -> Void)?
+  private(set) var ownsRoom = false
+  var confirmRoomExit: ((RoomExit, @escaping (Bool) -> Void) -> Void)?
+  var otherMemberCount: Int { people.filter { $0.id != me }.count }
+  var needsRoomExitConfirmation: Bool { connected && ownsRoom && otherMemberCount > 0 }
+
+  func leaveRoom() {
+    guard !leaving else { return }
+    func leave() { leaving = true; send(["op": "leave"]) }
+    guard needsRoomExitConfirmation else { leave(); return }
+    let originalMember = me
+    confirmRoomExit?(.leave) { [weak self] accepted in
+      guard accepted, let self, self.connected, self.me == originalMember else { return }
+      self.leaving = true
+      self.send(["op": "leave"])
+    }
+  }
+  let overlay = Overlay()
+  var draftKey: String { thread.map { "thread-\($0)" } ?? tab.rawValue }
+  var root: Entry? { entries.first { $0.id == thread } }
+  func replies(_ id: Int) -> [Entry] { repliesByRoot[id] ?? [] }
+  func unread(_ e: Entry) -> Bool {
+    let last = ([e] + replies(e.id)).filter { $0.authorID != me }.map(\.id).max() ?? 0
+    return last > (seen[e.id] ?? 0)
+  }
+  func openThread(_ id: Int) {
+    guard let entry = entries.first(where: { $0.id == id }) else { return }
+    thread = id
+    tab = entry.kind == "chat" ? .chat : .comments
+    revealPanel?()
+    noteRead()
+  }
+  func noteRead() {
+    guard let id = thread, discussionIsVisible() else { return }
+    if replyInbox.hasUnread(root: id) { replyInbox.read(root: id) }
+    let last = replies(id).last?.id ?? id
+    if seen[id] != last { seen[id] = last }
+  }
+  func choose(_ value: RoomTab) {
+    thread = nil
+    tab = value
+  }
+  var canPost: Bool {
+    guard !leaving && !roomClosed else { return false }
+    if thread == nil && tab == .comments {
+      return overlay.available && (point != nil || !selection.isEmpty)
+    }
+    return connected
+  }
+  func post() {
+    let key = draftKey
+    let raw = drafts[key] ?? ""
+    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard pending == nil, canPost, !text.isEmpty else { return }
+    let previous = failedDraftIDs[key]
+    let id: String
+    if let previous, previous.text == raw, previous.point == point { id = previous.id }
+    else { id = UUID().uuidString }
+    var msg: JSONObject = [
+      "op": "say", "kind": thread != nil ? "reply" : tab == .comments ? "comment" : "chat",
+      "text": text, "requestId": id,
+    ]
+    if let thread { msg["target"] = thread }
+    if thread == nil, tab == .comments, let point { msg["at"] = ["x": point.x, "y": point.y] }
+    pending = id
+    outgoing = (id, key, raw, point)
+    if previous?.id != id { draftFailures[key] = nil }
+    error = ""
+    send(msg)
+  }
+  func react(_ emoji: String, to id: Int? = nil) {
+    guard connected, !leaving, !roomClosed, !sendingReactions.values.contains(where: { $0.target == id && $0.emoji == emoji }) else { return }
+    let previous = failedReactions.first { $0.target == id && $0.emoji == emoji }
+    let request = previous ?? ReactionFailure(id: UUID().uuidString, target: id, emoji: emoji, message: "")
+    failedReactions.removeAll { $0.id == request.id }
+    sendingReactions[request.id] = request
+    var msg: JSONObject = ["op": "say", "kind": "reaction", "text": emoji, "requestId": request.id]
+    if let id { msg["target"] = id }
+    error = ""
+    send(msg)
+  }
+  var me = "", process: Process?, input: FileHandle?, buffer = Data(), closing = false
+  let readQueue = DispatchQueue(label: "together.bridge.output")
+  private let pasteboard: NSPasteboard
+  init(pasteboard: NSPasteboard = .general) {
+    self.pasteboard = pasteboard
+    overlay.pins.open = { [weak self] id in self?.openThread(id) }
+    overlay.placed = { [weak self] point in
+      self?.choose(.comments)
+      self?.point = point
+      self?.revealPanel?()
+    }
+    overlay.interaction = { [weak self] active in self?.send(["op": "interaction", "active": active]) }
+    overlay.pointer = { [weak self] p in
+      let at: Any = p.map { ["x": $0.x, "y": $0.y] as [String: CGFloat] } as Any? ?? NSNull()
+      self?.send(["op": "cursor", "at": at])
+    }
+    overlay.onChange = { [weak self] in
+      self?.alignment = $0
+      if self?.overlay.rect == nil { self?.send(["op": "cursor", "at": NSNull(), "reset": true]) }
+    }
+  }
+  func launch() {
+    guard let resource = Bundle.main.resourceURL else { return }
+    let env = ProcessInfo.processInfo.environment
+    let bins: [String?] =
+      [
+        resource.deletingLastPathComponent().appendingPathComponent("Helpers/node").path,
+        env["TOGETHER_NODE"], "/opt/homebrew/bin/node", "/usr/local/bin/node",
+        NSHomeDirectory() + "/.volta/bin/node",
+      ] + (env["PATH"] ?? "").split(separator: ":").map { String($0) + "/node" }
+    guard
+      let bin = bins.compactMap({ $0 }).first(where: {
+        FileManager.default.isExecutableFile(atPath: $0)
+      })
+    else {
+      error = "需要 Node.js 22 或更新版本。安装后重新打开面板"
+      return
+    }
+    let p = Process()
+    let out = Pipe()
+    let stdin = Pipe()
+    p.executableURL = URL(fileURLWithPath: bin)
+    p.arguments = [resource.appendingPathComponent("core/main.mjs").path]
+    p.currentDirectoryURL = resource
+    p.standardOutput = out
+    p.standardInput = stdin
+    input = stdin.fileHandleForWriting
+    out.fileHandleForReading.readabilityHandler = { [weak self] h in
+      let data = h.availableData
+      if data.isEmpty {
+        h.readabilityHandler = nil
+        return
+      }
+      self?.readQueue.async { [weak self] in self?.receive(data) }
+    }
+    p.terminationHandler = { [weak self] _ in
+      DispatchQueue.main.async {
+        guard let self, !self.closing else { return }
+        self.ready = false
+        self.busy = false
+        self.connected = false
+        self.pending = nil
+        self.outgoing = nil
+        self.overlay.clear("连接已关闭")
+        self.error = "本地连接已退出。请确认 Node.js 22+ 并重新打开面板"
+      }
+    }
+    do {
+      try p.run()
+      process = p
+    } catch { self.error = error.localizedDescription }
+  }
+  func receive(_ data: Data) {
+    buffer.append(data)
+    while let n = buffer.firstIndex(of: 10) {
+      let line = buffer.prefix(upTo: n)
+      let obj = (try? JSONSerialization.jsonObject(with: line)) as? JSONObject
+      buffer.removeSubrange(...n)
+      if let obj { DispatchQueue.main.async { self.update(obj) } }
+    }
+  }
+  func update(_ v: JSONObject) {
+    switch v["type"] as? String {
+    case "ready":
+      ready = true
+    case "progress":
+      let active = v["active"] as? Bool ?? false
+      let op = v["operation"] as? String
+      if op == "start" && busy && active {
+        switch v["stage"] as? String {
+        case "readingDocument": stage = "正在读取 Affinity 文档"
+        case "creatingRoom": stage = "正在创建房间"
+        case "joiningRoom": stage = "正在核对文档并加入房间"
+        default: break
+        }
+      }
+      if op == "sync" { syncStage = active ? (v["message"] as? String ?? "") : "" }
+      if op == "resume" { restoring = active }
+      if op == "leave" { leaving = active }
+    case "cancelled": busy = false; stage = ""
+    case "resumed": restoring = false
+    case "joined":
+      leaving = false; restoring = false
+      replyInbox = RoomReplies()
+      inviteError = ""
+      roomClosed = false
+      baselinePending = true
+      stage = ""
+      ownsRoom = v["ownsRoom"] as? Bool == true
+      initialAlignment = process?.isRunning == true
+      busy = false
+      connected = true
+      error = ""
+      pause = ""
+      status = ""
+      me = v["id"] as? String ?? ""
+      title = v["title"] as? String ?? ""
+      token = v["token"] as? String ?? ""
+      alternatives = [:]
+      for a in v["alternatives"] as? [[String: String]] ?? [] {
+        if let k = a["name"], let value = a["token"] { alternatives[k] = value }
+      }
+    case "left":
+      ownsRoom = false
+      roomClosed = false; syncStage = ""; restoring = false; leaving = false; stage = ""
+      connected = false
+      busy = false
+      initialAlignment = false
+      thread = nil
+      tab = .comments
+      point = nil
+      seen = [:]
+      drafts = [:]
+      draftFailures = [:]
+      failedDraftIDs = [:]
+      sendingReactions = [:]
+      failedReactions = []
+      replyInbox = RoomReplies()
+      inviteError = ""
+      pending = nil
+      outgoing = nil
+      overlay.ink.resetFeedback()
+      overlay.comments = []
+      people = []
+      repliesByRoot.removeAll()
+      entries = []
+      selection = []
+      token = ""
+      error = ""
+      overlay.available = false
+      overlay.clear("画布尚未对齐")
+    case "sent":
+      if WaitStyle.full {
+        let spoken = v["requestId"] as? String == outgoing?.id ? "消息已发送" : "回应已发送"
+        NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested,
+          userInfo: [.announcement: spoken, .priority: NSAccessibilityPriorityLevel.low.rawValue])
+      }
+      if let id = v["requestId"] as? String { sendingReactions[id] = nil }
+      if let item = outgoing, item.id == v["requestId"] as? String {
+        failedDraftIDs[item.key] = nil
+        draftFailures[item.key] = nil
+        if drafts[item.key] == item.text { drafts[item.key] = nil }
+        if item.key == RoomTab.comments.rawValue && point == item.point { point = nil }
+        pending = nil
+        outgoing = nil
+      }
+    case "error":
+      let message = v["message"] as? String ?? "发生错误"
+      if let id = v["requestId"] as? String, var reaction = sendingReactions.removeValue(forKey: id) {
+        reaction.message = message
+        failedReactions.append(reaction)
+      } else if let item = outgoing, item.id == v["requestId"] as? String {
+        draftFailures[item.key] = message
+        failedDraftIDs[item.key] = (item.id, item.text, item.point)
+        pending = nil
+        outgoing = nil
+      } else if v["field"] as? String == "invite" {
+        inviteError = message
+      } else {
+        error = message
+      }
+      NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested,
+        userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+      busy = false; restoring = false; leaving = false; stage = ""
+    case "state":
+      if let closed = v["roomClosed"] as? Bool, roomClosed != closed { roomClosed = closed }
+      let raw = v["peers"] as? [JSONObject] ?? []
+      let list = raw.map {
+        Person(
+          id: $0["id"] as? String ?? "", name: $0["name"] as? String ?? "",
+          color: $0["color"] as? String ?? "", action: $0["action"] as? String ?? "")
+      }
+      if list != people { people = list }
+      let feed = v["feed"] as? [JSONObject] ?? []
+      let conversation = v["entries"] as? [JSONObject]
+      let data =
+        conversation.map { items in
+          items
+            + feed.filter {
+              ($0["kind"] as? String) == "event"
+                || (($0["kind"] as? String) == "reaction" && !($0["target"] is Int))
+            }
+        } ?? feed
+      let rows = data.map(Entry.init).sorted { $0.id < $1.id }
+      if conversation != nil || v["feed"] != nil, replyInbox.needsSnapshot(rows) {
+        let added = replyInbox.receive(rows, me: me, visibleRoot: discussionIsVisible() ? thread : nil)
+        if let last = added.last {
+          NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested,
+            userInfo: [.announcement: last.author + " 回复了你的讨论", .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        }
+      }
+      if baselinePending && (conversation != nil || v["feed"] != nil) {
+        let chatRoots = Set(rows.filter { $0.kind == "chat" }.map(\.id))
+        for entry in rows {
+          let root = entry.rootID ?? entry.target ?? entry.id
+          if chatRoots.contains(root) { seen[root] = max(seen[root] ?? 0, entry.id) }
+        }
+        baselinePending = false
+      }
+      if rows != entries {
+        repliesByRoot = Dictionary(
+          grouping: rows.filter { $0.kind == "reply" }, by: { $0.rootID ?? $0.target ?? -1 })
+        entries = rows
+        noteRead()
+      }
+      let s = v["selection"] as? [String] ?? []
+      if selection != s { selection = s }
+      let msg = v["paused"] as? String ?? ""
+      let net = v["status"] as? String ?? ""
+      if pause != msg { pause = msg }
+      if status != net { status = net }
+      overlay.available = v["calibratable"] as? Bool ?? false
+      if !overlay.available {
+        point = nil
+        if overlay.rect != nil || overlay.picker != nil { overlay.clear("请在连接恢复后重新对齐") }
+      }
+      if initialAlignment && overlay.available {
+        initialAlignment = false
+        overlay.calibrate()
+      }
+      overlay.ink.marks = v["marks"] as? [JSONObject] ?? []
+      overlay.comments = overlay.ink.marks.compactMap(CanvasComment.init)
+      overlay.ink.peers = raw.filter { ($0["id"] as? String) != me }
+      overlay.ink.needsDisplay = true
+    default: break
+    }
+  }
+  func send(_ obj: JSONObject) {
+    do {
+      guard let input else { throw CocoaError(.fileWriteUnknown) }
+      try input.write(contentsOf: JSONSerialization.data(withJSONObject: obj) + Data([10]))
+    } catch {
+      var problem: JSONObject = ["type": "error", "message": "连接已关闭"]
+      problem["requestId"] = obj["requestId"]
+      update(problem)
+    }
+  }
+  func stop() {
+    closing = true
+    overlay.clear("")
+    try? input?.close()
+    input = nil
+  }
+  func start(_ mode: String, _ name: String, _ token: String) {
+    guard !busy else { return }
+    busy = true
+    stage = mode == "join" ? "正在校验房间令牌" : "正在准备房间"
+    inviteError = ""
+    error = ""
+    send([
+      "op": "start", "mode": mode, "name": name, "transport": "relay",
+      "relayURL": relayURL.trimmingCharacters(in: .whitespacesAndNewlines),
+      "token": token.trimmingCharacters(in: .whitespacesAndNewlines),
+    ])
+  }
+  func cancelStart() { if busy { send(["op": "cancel"]) } }
+  @discardableResult
+  func copy(_ text: String) -> Bool {
+    guard !text.isEmpty else { return false }
+    pasteboard.clearContents()
+    return pasteboard.setString(text, forType: .string)
+  }
+}

@@ -1,0 +1,385 @@
+import { boardOf, diff, signature } from "./model.mjs";
+import { call, decodeInvite, serve, relayURL } from "./room.mjs";
+
+export class Session {
+  constructor(host, emit) {
+    this.host = host;
+    this.emit = emit;
+    this.cursor = null;
+    this.interaction = false;
+    this.selection = [];
+    this.ended = false;
+    this.abort = new AbortController();
+    this.paused = "";
+    this.status = "";
+    this.peers = [];
+    this.feed = [];
+    this.entries = [];
+    this.capabilities = { replies: false, reactionToggles: false, persistentEntries: false, pointComments: false };
+    this.rev = -1;
+    this.feedSeq = -1;
+    this.lastSeen = 0;
+  }
+  checkActive() {
+    if (this.ended || this.abort.signal.aborted) throw Object.assign(Error("连接已取消"), { code: "CANCELLED" });
+  }
+  progress(operation, stage, message, active = true) {
+    if (!this.ended || operation === "leave") this.emit({ type: "progress", operation, stage, message, active });
+  }
+  async waiting(task) {
+    this.checkActive();
+    const signal = this.abort.signal;
+    let stop;
+    try {
+      return await Promise.race([task, new Promise((_, reject) => {
+        stop = () => reject(signal.reason);
+        signal.addEventListener("abort", stop, { once: true });
+      })]);
+    } finally { signal.removeEventListener("abort", stop); }
+  }
+  async slow(stage, message, task) {
+    let shown = false;
+    const timer = setTimeout(() => { shown = true; this.progress("sync", stage, message); }, 900);
+    try { return await task(); }
+    finally { clearTimeout(timer); if (shown) this.progress("sync", stage, "", false); }
+  }
+  async start({ mode, name, token, address, port, transport = "direct", relayURL: configuredRelay }) {
+    if (!["create", "join"].includes(mode)) throw Error("房间操作无效");
+    if (mode === "join") this.endpoint = decodeInvite(token);
+    if (mode === "create" && transport === "relay") this.relayURL = relayURL(configuredRelay);
+    this.progress("start", "readingDocument", "正在读取 Affinity 文档与预览…");
+    const snap = await this.waiting(this.host.snapshot());
+    this.checkActive();
+    this.local = boardOf(snap);
+    // The same rendered starting spread also checks artwork that layer metadata cannot describe.
+    if (snap.preview) this.local.art = signature(snap.preview);
+    this.doc = snap.documentId;
+    this.title = snap.title;
+    this.spread = snap.spreadIndex ?? 0;
+    if (mode === "create") {
+      this.progress("start", "creatingRoom", transport === "relay" ? "正在建立 HTTPS 公网房间…" : "正在建立局域网房间…");
+      if (transport === "relay") {
+        const created = await call(this.relayURL, { op: "create", board: this.local }, undefined, { signal: this.abort.signal });
+        this.endpoint = decodeInvite(created.token);
+        this.ownerKey = created.ownerKey;
+        this.invite = created.token;
+        this.relay = { close: () => call(this.endpoint.origin, { op: "destroy" }, this.ownerKey) };
+      } else {
+        this.relay = await serve(structuredClone(this.local), { address, port });
+        this.invite = this.relay.token;
+        this.alternatives = this.relay.alternatives;
+        this.endpoint = this.relay.local;
+      }
+    } else this.invite = token;
+    this.checkActive();
+    this.progress("start", "joiningRoom", "正在验证文档并加入房间…");
+    const result = await call(this.endpoint.origin, {
+      op: "join", name, invite: this.endpoint.key, baseline: signature(this.local),
+      ...(this.ownerKey ? { ownerKey: this.ownerKey } : {}),
+    }, undefined, { signal: this.abort.signal });
+    this.key = result.key;
+    this.checkActive();
+    this.id = result.id;
+    this.accept(result);
+    this.record(snap);
+    this.emit({ type: "joined", id: this.id, ownsRoom: Boolean(this.relay), token: this.invite,
+      alternatives: this.alternatives || [], title: this.title, bounds: this.local.bounds,
+      transport: this.endpoint.transport || "direct", relayURL: this.endpoint.relayURL || "" });
+    this.progress("start", "complete", "", false);
+    this.publish();
+    this.schedulePresence();
+    this.scheduleHost();
+  }
+  record(snap) {
+    this.snap = snap;
+    const ids = new Set(snap.selected);
+    this.selection = snap.layers.flatMap((l, i) => (ids.has(l.id) ? [i] : []));
+  }
+  accept(result) {
+    if (result.board && result.rev >= this.rev) {
+      this.remote = result.board;
+      this.rev = result.rev;
+    }
+    if (result.peers && (result.clock ?? 0) >= this.lastSeen) {
+      this.peers = result.peers;
+      this.lastSeen = result.clock ?? 0;
+    }
+    if (result.capabilities) this.capabilities = {
+      replies: result.capabilities.replies === true,
+      reactionToggles: result.capabilities.reactionToggles === true,
+      persistentEntries: result.capabilities.persistentEntries === true,
+      pointComments: result.capabilities.pointComments === true,
+    };
+    const sequence = result.feedSeq ?? result.feed?.at(-1)?.id ?? 0;
+    if (result.feed && sequence >= this.feedSeq) {
+      this.feed = result.feed;
+      if (Array.isArray(result.entries)) this.entries = result.entries;
+      else {
+        // Legacy hosts only return a rolling feed. Keep conversation items this
+        // client has actually seen; history dropped before joining is unavailable.
+        const known = new Map(this.entries.map(e => [e.id, e]));
+        for (const e of result.feed) if (["comment", "chat", "reply"].includes(e.kind)) known.set(e.id, e);
+        this.entries = [...known.values()].sort((a, b) => a.id - b.id).map(e => ({
+          ...e, rootId: e.rootId ?? e.id, reactions: e.reactions ?? []
+        }));
+      }
+      this.feedSeq = sequence;
+    }
+
+  }
+  request(data) {
+    return call(
+      this.endpoint.origin,
+      { ...data, rev: this.rev, feedSeq: this.feedSeq },
+      this.key,
+      { signal: this.abort.signal },
+    );
+  }
+  publish() {
+    if (this.ended) return;
+    const b = this.local.bounds,
+      box = (row) => ({
+        x: (row.x - b.x) / b.width,
+        y: (row.y - b.y) / b.height,
+        w: row.width / b.width,
+        h: row.height / b.height,
+      });
+    const visible = index => {
+      const visited = new Set();
+      while (index >= 0) {
+        if (visited.has(index)) return false;
+        visited.add(index);
+        const row = this.local.layers[index];
+        if (!row || !row.visible) return false;
+        index = row.parent ?? -1;
+      }
+      return true;
+    };
+    const peers = this.peers.map(p => ({
+      ...p,
+      boxes: p.selection.filter(visible).map(i => this.local.layers[i]).map(box),
+      editBoxes: (p.edits || []).filter(edit => !p.selection.includes(edit.index) && visible(edit.index))
+        .map(edit => ({ ...box(this.local.layers[edit.index]), index: edit.index,
+          time: edit.time, text: edit.text })),
+    }));
+    const names = this.local.layers.map(l => l.name || "未命名图层");
+    const layerName = entry => ({ ...entry, layer: entry.index != null ? names[entry.index] : undefined });
+    const feed = this.feed.map(layerName), entries = this.entries.map(layerName);
+    const anchor = event => {
+      if (event.index == null) return event.at;
+      if (!visible(event.index)) return null;
+      const row = this.local.layers[event.index];
+      return { x: (row.x + row.width - b.x) / b.width, y: (row.y - b.y) / b.height };
+    };
+    const marks = [];
+    for (const entry of entries) {
+      if (entry.kind !== "comment") continue;
+      const at = anchor(entry);
+      const participants = new Map();
+      for (const author of [entry, ...entries.filter(e => e.kind === "reply" && (e.rootId ?? e.target) === entry.id)]) {
+        const id = author.authorId ?? JSON.stringify([author.name, author.color]);
+        if (!participants.has(id)) participants.set(id, { id, name: author.name, color: author.color });
+      }
+      if (at) marks.push({ kind: "comment", ...at, id: entry.id, name: entry.name,
+        participants: [...participants.values()],
+        color: entry.color, body: entry.body, time: entry.time,
+        replyCount: entry.replyCount ?? entries.filter(e => e.kind === "reply" && (e.rootId ?? e.target) === entry.id).length,
+        text: "评论 #" + entry.id });
+    }
+    const latestReactions = new Map();
+    for (const event of feed) if (event.kind === "reaction") {
+      const key = event.target == null ? "free:" + event.id :
+        JSON.stringify([event.target, event.authorId ?? event.name, event.body]);
+      latestReactions.set(key, event);
+    }
+    for (const event of latestReactions.values()) {
+      if (event.reactionActive === false || Math.abs(Date.now() - event.time) >= 5000) continue;
+      let source = event, rootId = event.rootId;
+      if (event.target != null) {
+        const target = entries.find(e => e.id === event.target);
+        const root = target && entries.find(e => e.id === (target.rootId ?? target.id));
+        if (!root || root.kind !== "comment") continue;
+        source = root; rootId = root.id;
+      }
+      const at = anchor(source);
+      if (at) marks.push({ kind: "reaction", ...at, id: event.id, name: event.name,
+        color: event.color, body: event.body, text: event.body, time: event.time,
+        target: event.target ?? null, rootId: rootId ?? null });
+    }
+    const update = {
+      type: "state",
+      capabilities: this.capabilities,
+      peers,
+      feed,
+      entries,
+      marks,
+      paused: this.paused,
+      status: this.status,
+      roomClosed: this.roomClosed === true,
+      selection: this.selection.map((i) => names[i]),
+      calibratable: !!this.snap && !this.paused && !this.status,
+    };
+    const fingerprint = JSON.stringify(update);
+    if (fingerprint !== this.lastPublished) {
+      this.emit(update);
+      this.lastPublished = fingerprint;
+    }
+  }
+  schedulePresence() {
+    if (this.ended) return;
+    this.presenceTimer = setTimeout(async () => {
+      try {
+        const r = await this.request({
+          op: "sync",
+          cursor: this.paused ? null : this.cursor,
+          selection: this.paused ? [] : this.selection,
+          interaction: !this.paused && this.interaction,
+        });
+        this.accept(r);
+        this.status = "";
+      } catch (e) {
+        this.status = e.message;
+        if (e.code === "ROOM_CLOSED") {
+          this.roomClosed = true;
+          this.paused = e.message;
+          clearTimeout(this.hostTimer);
+        }
+      }
+      this.publish();
+      if (!this.roomClosed) this.schedulePresence();
+    }, 85);
+  }
+  scheduleHost() {
+    if (this.ended || this.paused) return;
+    this.hostTimer = setTimeout(async () => {
+      try {
+        await this.step();
+      } catch (e) {
+        this.paused = e.message;
+        this.cursor = null;
+        this.selection = [];
+      }
+      this.publish();
+      this.scheduleHost();
+    }, 550);
+  }
+  async step() {
+    const snap = await this.slow("readingDocument", "正在读取文档，同步将在读取完成后继续…", () => this.host.snapshot({ preview: false }));
+    if (this.ended) return;
+    if (snap.documentId !== this.doc || (snap.spreadIndex ?? 0) !== this.spread)
+      throw Error("活动文档或跨页已切换。请回到原文档后恢复");
+    let local = boardOf(snap);
+    const mine = diff(this.local, local).flatMap((op) => {
+      const before = {},
+        after = {};
+      for (const key of Object.keys(op.after)) {
+        if (this.remote.layers[op.index][key] === op.after[key]) continue;
+        before[key] = op.before[key];
+        after[key] = op.after[key];
+      }
+      return Object.keys(after).length
+        ? [{ index: op.index, before, after }]
+        : [];
+    });
+    if (mine.length) {
+      const result = await this.request({ op: "edit", ops: mine });
+      if (this.ended) return;
+      this.accept(result);
+    }
+    const target = structuredClone(this.remote);
+    const incoming = diff(local, target);
+    let current = snap;
+    for (const op of incoming) {
+      if (this.ended) return;
+      const layer = current.layers[op.index];
+      // Check the unrounded host values against the expected 0.001 pt network precision.
+      const expected = Object.fromEntries(
+        Object.keys(op.before).map((k) => [k, layer[k]]),
+      );
+      if (
+        Object.keys(expected).some(
+          (k) => local.layers[op.index][k] !== op.before[k],
+        )
+      )
+        throw Error("图层在应用期间发生变化，同步已暂停");
+      current = await this.slow("applyingChanges", "正在将协作者的修改写入 Affinity…", () => this.host.apply({
+        documentId: this.doc,
+        layerId: layer.id,
+        changes: op.after,
+        expected,
+      }));
+      if (
+        current.documentId !== this.doc ||
+        (current.spreadIndex ?? 0) !== this.spread
+      )
+        throw Error("活动文档已切换");
+      const applied = boardOf(current),
+        planned = structuredClone(local);
+      Object.assign(planned.layers[op.index], op.after);
+      if (diff(planned, applied).length)
+        throw Error("宿主结果与预期不同，已暂停后续写入");
+      local = applied;
+    }
+    this.local = local;
+    this.record(current);
+  }
+  async say(kind, text, target, at, requestId) {
+    if (kind === "reply" && !this.capabilities.replies)
+      throw Error("当前房间版本不支持文字回复。请升级房主后重试；也可另发普通发言");
+    const explicitPoint = at !== undefined;
+    const packet = {
+      op: "say", kind, text, target, requestId,
+      index: explicitPoint ? null : this.selection[0],
+      at: explicitPoint ? at : this.cursor ?? this.lastPoint,
+      ...(explicitPoint ? { anchor: "point" } : {}),
+    };
+    // A manual retry must keep the original canvas anchor even if the selection moved.
+    if (requestId) {
+      this.unsent ??= new Map();
+      if (!this.unsent.has(requestId)) this.unsent.set(requestId, packet);
+    }
+    const result = await this.request(requestId ? this.unsent.get(requestId) : packet);
+    this.unsent?.delete(requestId);
+    this.accept(result);
+    this.publish();
+  }
+
+  async resume() {
+    if (!this.paused) return;
+    clearTimeout(this.hostTimer);
+    this.progress("resume", "checkingDocument", "正在检查房间连接、原文档与图层状态…");
+    try {
+      this.accept(await this.request({ op: "sync" }));
+      await this.step();
+      this.checkActive();
+      this.paused = "";
+      this.status = "";
+      this.publish();
+      this.emit({ type: "resumed" });
+      this.scheduleHost();
+    } catch (error) {
+      this.paused = error.message;
+      this.publish();
+      throw error;
+    } finally { this.progress("resume", "complete", "", false); }
+  }
+  cancel() {
+    if (this.abort.signal.aborted) return;
+    this.ended = true;
+    this.abort.abort(Object.assign(Error("连接已取消"), { code: "CANCELLED" }));
+    clearTimeout(this.presenceTimer);
+    clearTimeout(this.hostTimer);
+    this.host.close();
+  }
+  async close({ silent = false } = {}) {
+    if (this.closing) return this.closing;
+    if (!silent) this.progress("leave", "closingRoom", this.relay ? "正在结束房间…" : "正在离开房间…");
+    this.cancel();
+    this.closing = (async () => {
+      if (this.key) await call(this.endpoint.origin, { op: "leave" }, this.key).catch(() => {});
+      try { await this.relay?.close(); } catch {}
+      if (!silent) this.progress("leave", "complete", "", false);
+    })();
+    return this.closing;
+  }
+}

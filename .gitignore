@@ -1,0 +1,14 @@
+PROJECT.md
+build/
+private/
+*.log
+.DS_Store
+node_modules/
+.env
+.env.*
+!.env.example
+relay/hosted/.openai/
+*.pkg
+*.exe
+*.mp4
+!docs/media/*.mp4
