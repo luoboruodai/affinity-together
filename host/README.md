@@ -21,8 +21,10 @@ The connection is lazy and uses the existing trusted Affinity MCP service at
 `http://127.0.0.1:6767/sse`, falling back to IPv6 loopback. It reads the SDK preamble
 before executing application-owned scripts. Optional `createHost({url,
 requestTimeout})` configures a local endpoint/timeout; HTTP loopback is mandatory,
-redirects are rejected. No remote request can supply JavaScript. The host never
-launches Affinity, opens/closes documents, saves files or changes preferences.
+redirects are rejected. No remote request can supply JavaScript. When the user creates a file-sharing room, the adapter uses Affinity’s
+`saveAsPackage` to export an editable copy within its permitted Desktop location.
+Joining opens a verified native file with `Document.load` and selects the host’s
+spread. The owner keeps the original working path and unsaved state.
 
 ## Snapshot
 

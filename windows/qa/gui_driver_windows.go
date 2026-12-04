@@ -19,9 +19,19 @@ var u = syscall.NewLazyDLL("user32.dll")
 var g = syscall.NewLazyDLL("gdi32.dll")
 
 func proc(name string) *syscall.LazyProc { return u.NewProc(name) }
-func ptr(s string) uintptr               { p, _ := syscall.UTF16PtrFromString(s); return uintptr(unsafe.Pointer(p)) }
-func address[T any](v *T) uintptr        { return uintptr(unsafe.Pointer(v)) }
-func number(s string) uintptr            { n, _ := strconv.ParseUint(s, 10, 64); return uintptr(n) }
+
+var stringsInUse [][]uint16
+
+func ptr(s string) uintptr {
+	text, err := syscall.UTF16FromString(s)
+	if err != nil {
+		panic(err)
+	}
+	stringsInUse = append(stringsInUse, text)
+	return uintptr(unsafe.Pointer(&text[0]))
+}
+func address[T any](v *T) uintptr { return uintptr(unsafe.Pointer(v)) }
+func number(s string) uintptr     { n, _ := strconv.ParseUint(s, 10, 64); return uintptr(n) }
 
 type point struct{ X, Y int32 }
 type rect struct{ L, T, R, B int32 }
