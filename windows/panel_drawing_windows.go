@@ -129,6 +129,37 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 	}
 	return false
 }
+
+type messageBylineFrames struct{ avatar, name, clock uiRect }
+
+func captionWidth(dc uintptr, text string) int32 {
+	measured := uiRect{R: dpi(10000), B: dpi(20)}
+	label(dc, text, &measured, smallFont, muted, 0x420)
+	return measured.R
+}
+
+func layoutMessageByline(dc uintptr, row uiRect, name, clock string, mine bool) messageBylineFrames {
+	left, right := row.L+dpi(8), row.R-dpi(8)
+	if !mine {
+		right -= dpi(24)
+	}
+	clockWidth, clockGap := int32(0), int32(0)
+	if clock != "" {
+		clockWidth = captionWidth(dc, clock)
+		clockGap = dpi(8)
+	}
+	nameWidth := min(captionWidth(dc, name), max(0, right-left-dpi(26)-clockGap-clockWidth))
+	width := dpi(26) + nameWidth + clockGap + clockWidth
+	start := left
+	if mine {
+		start = right - width
+	}
+	avatar := uiRect{start, row.T, start + dpi(20), row.B}
+	nameBox := uiRect{avatar.R + dpi(6), row.T, avatar.R + dpi(6) + nameWidth, row.B}
+	clockBox := uiRect{nameBox.R + clockGap, row.T, nameBox.R + clockGap + clockWidth, row.B}
+	return messageBylineFrames{avatar, nameBox, clockBox}
+}
+
 func (p *panel) drawDiscussion(d *uiDraw) {
 	r, dc := d.Box, d.DC
 	fill(dc, r, bg)
@@ -158,22 +189,17 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 	}
 	offset := int32(math.Round(-8 * (1 - alpha)))
 	y := r.T + dpi(4) + offset
-	avatarX := x
-	if own {
-		avatarX = r.R - dpi(100)
-	}
-	canAvatar(dc, e, avatarX, y, dpi(20))
-	byline := str(e, "name")
+	clock := ""
 	if timestamp, ok := e["time"].(float64); ok {
-		byline += "   " + time.UnixMilli(int64(timestamp)).Local().Format("15:04")
+		clock = time.UnixMilli(int64(timestamp)).Local().Format("15:04")
 	}
-	rr := uiRect{avatarX + dpi(26), y, r.R - dpi(28), y + dpi(20)}
-	flags := uint32(0x24)
-	if own {
-		rr.R = r.R - dpi(8)
-		flags |= 2
+	byline := layoutMessageByline(dc, uiRect{r.L, y, r.R, y + dpi(20)}, str(e, "name"), clock, own)
+	canAvatar(dc, e, byline.avatar.L, byline.avatar.T, dpi(20))
+	nameRect, clockRect := byline.name, byline.clock
+	label(dc, str(e, "name"), &nameRect, smallFont, blend(bg, muted, alpha), 0x8024)
+	if clock != "" {
+		label(dc, clock, &clockRect, smallFont, blend(bg, muted, alpha), 0x24)
 	}
-	label(dc, byline, &rr, smallFont, blend(bg, muted, alpha), flags)
 	if !own {
 		smile := uiRect{r.R - dpi(28), y, r.R - dpi(4), y + dpi(24)}
 		label(dc, "☺", &smile, panelFont, accent, 0x25)
@@ -200,6 +226,7 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 	}
 	if summary := p.entrySummary(e); summary != "" {
 		footer := uiRect{x + dpi(4), bubble.B + dpi(4), r.R - dpi(8), r.B}
+		flags := uint32(0x24)
 		if own {
 			footer.L = r.L
 			flags = 0x26

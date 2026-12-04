@@ -126,3 +126,40 @@ func TestNativePanelParityControlsAndDiscussionReadState(t *testing.T) {
 		t.Fatal("copy feedback has no stable lifetime")
 	}
 }
+
+func TestMessageBylineKeepsAvatarNameAndClockIndependent(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	dc, _, _ := gdi.NewProc("CreateCompatibleDC").Call(0)
+	defer gdi.NewProc("DeleteDC").Call(dc)
+	priorFont := smallFont
+	smallFont = makeFont(11, 400)
+	defer func() { gdi.NewProc("DeleteObject").Call(smallFont); smallFont = priorFont }()
+	for _, width := range []int32{278, 318, 392} {
+		for _, mine := range []bool{false, true} {
+			row := uiRect{0, 4, dpi(width), dpi(24)}
+			for _, name := range []string{"Windows CI", "林青", "A very long collaborator name that should truncate at the end"} {
+				got := layoutMessageByline(dc, row, name, "15:04", mine)
+				if got.avatar.L < row.L+dpi(8) || got.avatar.R+dpi(6) > got.name.L || got.name.R+dpi(8) > got.clock.L {
+					t.Fatalf("overlapping byline at %d/%t: %#v", width, mine, got)
+				}
+				if got.clock.R-got.clock.L < captionWidth(dc, "15:04") {
+					t.Fatalf("clock was clipped: %#v", got)
+				}
+				if len(name) < 20 && got.name.R-got.name.L < captionWidth(dc, name) {
+					t.Fatalf("normal name lost its prefix: %q %#v", name, got)
+				}
+				expectedRight := row.R - dpi(8)
+				if mine && got.clock.R != expectedRight {
+					t.Fatalf("own metadata is not right aligned: %#v", got)
+				}
+				if !mine && got.clock.R > expectedRight-dpi(24) {
+					t.Fatalf("remote metadata overlaps message action: %#v", got)
+				}
+				if len(name) > 20 && got.name.R-got.name.L >= captionWidth(dc, name) {
+					t.Fatal("fixture must exercise trailing-ellipsis width")
+				}
+			}
+		}
+	}
+}
