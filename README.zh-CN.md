@@ -40,6 +40,6 @@ Together 使用靠近 Affinity 的独立原生面板。建房时传输整个文�
 
 Node.js 22 或更新版本可运行 `npm test`。在 Apple 芯片 Mac 上，使用 `TOGETHER_NODE_DIST=/path/to/node-distribution bash build.sh` 构建。Windows 安装器在 GitHub 的原生 Windows 运行器上构建与测试。
 
-[验收记录与录屏](docs/verification.md)　｜　[Windows 构建](.github/workflows/windows-release.yml)　｜　[Affinity 宿主适配](host/README.md)　｜　[房间服务](relay/README.md)　｜　[示例文档](examples/会合.svg)
+[Mac 面板与画布实录](docs/verification.md#macos)　｜　[Windows 面板与画布实录](docs/verification.md#windows)　｜　[Windows 构建](.github/workflows/windows-release.yml)　｜　[Affinity 宿主适配](host/README.md)　｜　[房间服务](relay/README.md)　｜　[示例文档](examples/会合.svg)
 
 独立项目。第三方组件的许可见 [Affinity MCP 适配器](host/LICENSE.affinity-mcp) 与 [BudouX 声明](native/budoux/NOTICE)。

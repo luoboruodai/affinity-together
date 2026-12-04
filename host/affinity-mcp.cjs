@@ -97,7 +97,7 @@ class AffinityMCP {
     const init = await this.request('initialize', {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: 'affinity-together-host', version: '0.1.1' }
+      clientInfo: { name: 'affinity-together-host', version: '0.1.0' }
     });
     if (init.protocolVersion && init.protocolVersion !== PROTOCOL_VERSION) {
       throw Error(`不支持的 Affinity MCP 协议：${init.protocolVersion}`);

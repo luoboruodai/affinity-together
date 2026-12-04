@@ -24,9 +24,9 @@ function rows(){return JSON.parse(run('dump',app.pid))}
 function button(id){return rows().find(row=>row.id===id)}
 async function until(read,message,timeout=30000){const end=Date.now()+timeout;while(Date.now()<end){try{const v=await read();if(v)return v}catch(error){if(Date.now()+400>=end)throw error}await delay(160)}throw Error('Timed out: '+message)}
 async function set(id,text){
- const file=path.join(evidence,'input-'+id+'.txt');fs.writeFileSync(file,text);run('set',app.pid,id,file);
- try{await until(()=>run('get',app.pid,id)===text,'native edit value '+id)}
- catch(error){const actual=run('get',app.pid,id);fs.writeFileSync(path.join(evidence,'edit-failure.json'),JSON.stringify({id,expectedLength:text.length,actualLength:actual.length,actual:id===104?actual:'[room input omitted]',controls:rows().map(({id,visible,enabled,rect})=>({id,visible,enabled,rect}))},null,2));throw error}
+ const file=path.join(evidence,'input-'+id+'.txt');fs.writeFileSync(file,text);let setting;
+ try{setting=JSON.parse(run('set',app.pid,id,file));await until(()=>run('get',app.pid,id)===text,'native edit value '+id)}
+ catch(error){const actual=run('get',app.pid,id);fs.writeFileSync(path.join(evidence,'edit-failure.json'),JSON.stringify({id,setting,probe:JSON.parse(run('probe',app.pid,id)),expectedLength:text.length,actualLength:actual.length,actual:id===104?actual:'[room input omitted]',controls:rows().map(({id,visible,enabled,rect})=>({id,visible,enabled,rect}))},null,2));throw error}
 }
 function click(id){run('click',app.pid,id)}
 async function screen(name,pid=app.pid,mode='capture'){try{run(mode,pid,path.join(evidence,name+'.bmp'))}catch(error){captureLimits.push({name,message:error.message})}}

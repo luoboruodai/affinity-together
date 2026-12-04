@@ -30,14 +30,25 @@ func ptr(s string) uintptr {
 	stringsInUse = append(stringsInUse, text)
 	return uintptr(unsafe.Pointer(&text[0]))
 }
-func address[T any](v *T) uintptr { return uintptr(unsafe.Pointer(v)) }
-func number(s string) uintptr     { n, _ := strconv.ParseUint(s, 10, 64); return uintptr(n) }
+
+// This probe passes addresses through LazyProc.Call wrappers. Retaining typed
+// pointers makes each native output heap-backed and live until the probe exits.
+var nativeArguments []any
+
+func address[T any](v *T) uintptr {
+	nativeArguments = append(nativeArguments, v)
+	return uintptr(unsafe.Pointer(v))
+}
+func number(s string) uintptr { n, _ := strconv.ParseUint(s, 10, 64); return uintptr(n) }
 
 type point struct{ X, Y int32 }
 type rect struct{ L, T, R, B int32 }
 
+var windowTextBuffer [8192]uint16
+
 func text(h uintptr) string {
-	buf := make([]uint16, 8192)
+	buf := windowTextBuffer[:]
+	buf[0] = 0
 	proc("SendMessageW").Call(h, 13, uintptr(len(buf)), address(&buf[0]))
 	return syscall.UTF16ToString(buf)
 }
@@ -379,7 +390,11 @@ func main() {
 		if e != nil {
 			panic(e)
 		}
-		send(child, 12, 0, ptr(string(b)))
+		result, _, lastError := proc("SendMessageW").Call(child, 12, 0, ptr(string(b)))
+		json.NewEncoder(os.Stdout).Encode(map[string]any{"setResult": result, "lastError": lastError.Error()})
+		if result == 0 {
+			os.Exit(11)
+		}
 	case "click":
 		enabled, _, _ := proc("IsWindowEnabled").Call(child)
 		if enabled == 0 {
@@ -388,6 +403,11 @@ func main() {
 		send(child, 0xf5, 0, 0)
 	case "get":
 		fmt.Print(text(child))
+	case "probe":
+		length := send(child, 14, 0, 0)
+		windowTextBuffer[0] = 0
+		count, _, lastError := proc("SendMessageW").Call(child, 13, uintptr(len(windowTextBuffer)), address(&windowTextBuffer[0]))
+		json.NewEncoder(os.Stdout).Encode(map[string]any{"length": length, "count": count, "lastError": lastError.Error()})
 	case "list":
 		items := []string{}
 		n := int(send(child, 0x18b, 0, 0))

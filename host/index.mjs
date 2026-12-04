@@ -56,7 +56,14 @@ export function createHost({ url, requestTimeout = 15000 } = {}) {
     if (client.ready) return;
     try {
       await client.connect();
-      await client.callTool('read_sdk_documentation_topic', { filename: 'preamble' });
+      const readPreamble = () => client.callTool('read_sdk_documentation_topic', { filename: 'preamble' });
+      try { await readPreamble(); }
+      catch (cause) {
+        // Affinity can briefly return this while bringing its SDK library online.
+        if (cause.message !== 'File not found') throw cause;
+        await client.callTool('list_sdk_documentation', {});
+        await readPreamble();
+      }
       preambleRead = true;
     } catch (cause) {
       client.close();

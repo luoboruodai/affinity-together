@@ -93,6 +93,7 @@ type panel struct {
 	viewports                                                        map[string]discussionViewport
 	historyOpen                                                      bool
 	historyIDs                                                       []int
+	initialAlignment                                                 bool
 	noticeStarted                                                    time.Time
 	listOriginal                                                     uintptr
 	suppress                                                         bool
@@ -437,6 +438,7 @@ func (p *panel) update(m map[string]any) {
 		p.issue = ""
 		p.stage = ""
 	case "joined":
+		p.initialAlignment = true
 		p.joined = true
 		p.busy = false
 		p.leaving = false
@@ -533,6 +535,7 @@ func (p *panel) update(m map[string]any) {
 		p.recovering = false
 		p.leaving = false
 	case "left", "stopped":
+		p.initialAlignment = false
 		p.cvs.close()
 		p.joined = false
 		p.busy = false
@@ -639,6 +642,10 @@ func (p *panel) waitText() string {
 	return ""
 }
 func (p *panel) refresh() {
+	if p.initialAlignment && p.joined && p.cvs != nil && p.cvs.available && p.cvs.findHost() != 0 {
+		p.initialAlignment = false
+		p.cvs.calibrate()
+	}
 	status := p.waitText()
 	if status != p.lastStatus {
 		setText(p.controls[statusID], status)

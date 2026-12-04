@@ -40,6 +40,6 @@ The room service holds the shared file, synchronized layer state and discussion.
 
 Run `npm test` with Node.js 22 or later. Build on an Apple silicon Mac with `TOGETHER_NODE_DIST=/path/to/node-distribution bash build.sh`. Windows Setup is built and exercised on a native GitHub Actions runner.
 
-[Installation checks and recordings](docs/verification.md)　｜　[Windows workflow](.github/workflows/windows-release.yml)　｜　[Host adapter](host/README.md)　｜　[Room service](relay/README.md)　｜　[Sample document](examples/会合.svg)
+[Mac panel and canvas recordings](docs/verification.md#macos)　｜　[Windows panel and canvas recordings](docs/verification.md#windows)　｜　[Windows workflow](.github/workflows/windows-release.yml)　｜　[Host adapter](host/README.md)　｜　[Room service](relay/README.md)　｜　[Sample document](examples/会合.svg)
 
 Independent project. See the [Affinity MCP adapter license](host/LICENSE.affinity-mcp) and [BudouX notices](native/budoux/NOTICE).
