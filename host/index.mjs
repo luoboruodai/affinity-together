@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { open } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { scriptFor } from './script.mjs';
 const require = createRequire(import.meta.url);
@@ -113,6 +114,28 @@ export function createHost({ url, requestTimeout = 15000 } = {}) {
     return value;
   }
   return {
+    documentDirectory() {
+      return enqueue(async () => { await connect(); return execute({action:'directory'}); });
+    },
+    exportDocument(path, documentId) {
+      return enqueue(async () => {
+        if (!binding || binding.raw.documentId !== documentId) throw error('DOCUMENT_CHANGED', '请重新选择建房文档');
+        return execute({action:'exportDocument', path, documentId, guard:binding.raw.guard});
+      });
+    },
+    openDocument(path) {
+      return enqueue(async () => {
+        const file = await open(path,'r');
+        try {
+          const header = Buffer.alloc(4);
+          const {bytesRead} = await file.read(header,0,4,0);
+          if (bytesRead !== 4 || header.toString('hex') !== '00ff4b41')
+            throw error('INVALID_DOCUMENT', '收到的文件不是 Affinity 原生文档');
+        } finally { await file.close(); }
+        await connect();
+        return execute({action:'openDocument',path});
+      });
+    },
     snapshot(options = {}) {
       if (!record(options) || Object.keys(options).some(key => key !== 'preview') ||
           has(options, 'preview') && typeof options.preview !== 'boolean') {

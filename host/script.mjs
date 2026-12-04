@@ -53,7 +53,27 @@ function run(request) {
   }
   function clean(c) { const { nodes, doc, ...value } = c; return value; }
   try {
+    if (request.action === 'directory') {
+      const { Application } = require('/application.js');
+      console.log(marker + JSON.stringify({ok:true, value:Application.userDesktopPath}));
+      return;
+    }
+    if (request.action === 'openDocument') {
+      const doc = Document.load(request.path);
+      if (!doc || !Document.current || String(doc.sessionUuid) !== String(Document.current.sessionUuid))
+        fail('OPEN_DOCUMENT_FAILED', '请在 Affinity 中切换到刚收到的房间文档');
+      console.log(marker + JSON.stringify({ok:true,value:String(doc.sessionUuid)}));
+      return;
+    }
     let c = capture();
+    if (request.action === 'exportDocument') {
+      if (!c.doc || c.documentId !== request.documentId || c.guard !== request.guard)
+        fail('DOCUMENT_CHANGED', '建房期间文档已更改，请重新创建房间');
+      const { PackageResourcesPolicy } = require('/document.js');
+      c.doc.saveAsPackage(request.path, PackageResourcesPolicy.None);
+      console.log(marker + JSON.stringify({ok:true,value:true}));
+      return;
+    }
     if (request.action === 'apply') {
       if (!c.doc || c.documentId !== request.documentId) fail('DOCUMENT_CHANGED', 'The bound document is no longer current');
       if (c.guard !== request.guard) fail('STALE_SNAPSHOT', 'The document changed; refresh before applying');

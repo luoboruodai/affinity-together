@@ -15,6 +15,8 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/root" "$stage/components"
 ditto --noextattr --norsrc "$app" "$stage/root/Affinity Together.app"
 pkgbuild --analyze --root "$stage/root" "$stage/bundles.plist"
+# The public 0.1.0 replaces a higher-numbered preview with the same bundle ID.
+plutil -replace 0.BundleIsVersionChecked -bool false "$stage/bundles.plist"
 plutil -replace 0.BundleIsRelocatable -bool false "$stage/bundles.plist"
 plutil -replace 0.BundleOverwriteAction -string upgrade "$stage/bundles.plist"
 pkgbuild --root "$stage/root" --component-plist "$stage/bundles.plist" --install-location /Applications \

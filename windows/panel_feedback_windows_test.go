@@ -1,0 +1,122 @@
+//go:build windows
+
+package main
+
+import (
+	"runtime"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+func discussionEntry(id int, author, kind string, root int) map[string]any {
+	e := map[string]any{"id": float64(id), "authorId": author, "name": author, "kind": kind, "body": "核对标题留白", "color": "#7862F4"}
+	if root > 0 {
+		e["rootId"] = float64(root)
+	}
+	return e
+}
+func TestRepliesMatchSnapshotReadDismissAndOwnRootRules(t *testing.T) {
+	var inbox replyInbox
+	rows := []map[string]any{discussionEntry(1, "me", "chat", 0), discussionEntry(2, "other", "comment", 0)}
+	inbox.receive(rows, "me", 0)
+	rows = append(rows, discussionEntry(3, "other", "reply", 1), discussionEntry(4, "third", "reply", 2), discussionEntry(5, "me", "reply", 1))
+	inbox.receive(rows, "me", 0)
+	inbox.receive(rows, "me", 0)
+	if inbox.unread() != 1 || len(inbox.history) != 1 || inbox.cards()[0].id != 3 {
+		t.Fatalf("wrong recipient baseline %#v", inbox)
+	}
+	inbox.dismiss(3)
+	if len(inbox.cards()) != 0 || inbox.unread() != 1 || len(inbox.history) != 1 {
+		t.Fatal("dismiss should preserve unread history")
+	}
+	inbox.read(1)
+	if inbox.unread() != 0 {
+		t.Fatal("opening own discussion should clear its unread reply")
+	}
+	rows = append(rows, discussionEntry(6, "other", "reply", 1))
+	inbox.receive(rows, "me", 1)
+	if inbox.unread() != 0 || len(inbox.history) != 2 {
+		t.Fatal("visible-thread reply should arrive read")
+	}
+}
+func TestChatColorsUseMacGradientStops(t *testing.T) {
+	if chatColor(0) != rgb(11, 127, 134) || chatColor(.28) != rgb(13, 148, 136) || chatColor(.6) != rgb(16, 163, 127) || chatColor(1) != rgb(31, 191, 143) {
+		t.Fatal("palette diverges from Mac gradient")
+	}
+	if blend(bg, ink, 0) != bg || blend(bg, ink, 1) != ink {
+		t.Fatal("arrival fading changes final colors")
+	}
+}
+func TestNativePanelParityControlsAndDiscussionReadState(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	saved := ui
+	defer func() { ui = saved }()
+	appInstance, _, _ = kernel.NewProc("GetModuleHandleW").Call(0)
+	name := ptr("TogetherPanelParityTest")
+	wc := uiClass{Proc: syscall.NewCallback(panelProc), Instance: appInstance, Background: brush(bg), Name: name}
+	wc.Size = uint32(unsafe.Sizeof(wc))
+	ui32.NewProc("RegisterClassExW").Call(addr(&wc))
+	panelFont = makeFont(13, 400)
+	smallFont = makeFont(11, 400)
+	headingFont = makeFont(25, 600)
+	titleFont = makeFont(15, 600)
+	h, _, _ := createWnd.Call(0, addr(name), addr(ptr("Together panel regression")), 0xcf0000, 0, 0, 400, 640, 0, 0, appInstance, 0)
+	if h == 0 {
+		t.Fatal("native regression panel unavailable")
+	}
+	ui = panel{h: h, joining: true, tab: "comments", controls: map[int]uintptr{}, drafts: map[string]string{}, failures: map[string]*postIntent{}, errors: map[string]string{}, reactions: map[string]map[string]any{}}
+	ui.init()
+	defer func() {
+		ui.cvs.close()
+		ui32.NewProc("DestroyWindow").Call(h)
+		ui32.NewProc("UnregisterClassW").Call(addr(name), appInstance)
+	}()
+	ui.ready = true
+	ui.issue = ""
+	ui.update(map[string]any{"type": "joined", "id": "me", "title": "协作回归"})
+	rows := []map[string]any{discussionEntry(1, "me", "chat", 0)}
+	state := map[string]any{"type": "state", "entries": []any{rows[0]}, "peers": []any{map[string]any{"id": "me", "name": "林青", "color": "#7862F4"}}, "calibratable": false}
+	ui.update(state)
+	rows = append(rows, discussionEntry(2, "other", "reply", 1))
+	state["entries"] = []any{rows[0], rows[1]}
+	ui.update(state)
+	if ui.inbox.unread() != 1 {
+		t.Fatal("reply notification missing")
+	}
+	for _, width := range []int32{310, 350, 424} {
+		ui32.NewProc("SetWindowPos").Call(h, 0, 0, 0, signed(dpi(width+16)), signed(dpi(610)), 0x16)
+		ui.render(true)
+		for _, id := range []int{historyID, roomMenuID, inviteID, onlineCountID, alignID, sendID} {
+			if ui.controls[id] == 0 {
+				t.Fatalf("missing native control %d", id)
+			}
+			var r uiRect
+			ui32.NewProc("GetWindowRect").Call(ui.controls[id], addr(&r))
+			if r.R <= r.L || r.B <= r.T {
+				t.Fatalf("collapsed control %d at width %d", id, width)
+			}
+		}
+	}
+	ui.historyOpen = true
+	ui.historyRows()
+	ui.layoutFeedback()
+	if int(send(ui.controls[historyListID], 0x18b, 0, 0)) != 1 {
+		t.Fatal("history does not contain actual reply")
+	}
+	ui.openThread(1)
+	if ui.historyOpen || ui.thread != 1 || ui.inbox.unread() != 1 {
+		t.Fatal("hidden panel must keep unread replies until revealed")
+	}
+	ui32.NewProc("ShowWindow").Call(h, 4)
+	ui.noteRead()
+	if ui.inbox.unread() != 0 || ui.unread(1) {
+		t.Fatal("visible discussion did not mark read")
+	}
+	ui.tell("已复制房间令牌")
+	if time.Until(ui.noticeUntil) < 2*time.Second || ui.noticeStarted.IsZero() {
+		t.Fatal("copy feedback has no stable lifetime")
+	}
+}

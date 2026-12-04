@@ -9,12 +9,14 @@ const delay = () => new Promise(resolve => setTimeout(resolve, 1));
 function fixture(t) {
   const sql = new DatabaseSync(":memory:");
   sql.exec(readFileSync(new URL("../relay/hosted/drizzle/0000_rooms.sql", import.meta.url),"utf8"));
+  sql.exec(readFileSync(new URL("../relay/hosted/drizzle/0001_room_documents.sql", import.meta.url),"utf8"));
   t.after(() => sql.close());
   const queries = [], db = {afterSelect:null};
   db.prepare = text => {
     let values = [];
     const statement = {
       bind(...next) { values = next; return statement; },
+      async all() { return {results:sql.prepare(text).all(...values)}; },
       async first() {
         await delay();
         queries.push(text);
@@ -138,4 +140,35 @@ test("a pruning snapshot retries when a near-expiry member sent a newer heartbea
   const edited=await f.request({op:"edit",ops:[{index:0,before:{x:24},after:{x:64}}]},owner.key);
   assert.equal(edited.board.layers[0].x,64);
   assert.deepEqual(edited.peers.find(member=>member.id===guest.id).cursor,{x:0.9,y:0.9});
+});
+
+
+test("a file invite resolves only after the owner uploads, expires on close, and keeps bytes private", async t => {
+  const f=fixture(t), objects=new Map();
+  const env={DB:f.db, BUCKET:{
+    async put(key,stream,opts) {
+      const bytes=await new Response(stream).bytes();
+      const actual=Buffer.from(await crypto.subtle.digest("SHA-256",bytes)).toString("hex");
+      assert.equal(actual,opts.sha256); objects.set(key,bytes);
+    },
+    async get(key) { const body=objects.get(key); return body && {body}; },
+    async delete(keys) { for(const key of [keys].flat()) objects.delete(key); }
+  }};
+  const hit=(url,opts)=>worker.fetch(new Request("https://relay.test"+url,opts),env);
+  const post=(url,body,auth)=>hit(url,{method:"POST",headers:{"Content-Type":"application/json",...(auth?{Authorization:"Bearer "+auth}:{})},body:JSON.stringify(body)});
+  const bytes=Buffer.from("native document fixture");
+  const info={name:"Design.afpackage",size:bytes.length,sha256:Buffer.from(await crypto.subtle.digest("SHA-256",bytes)).toString("hex")};
+  const created=await (await post("/together/v1",{op:"create",board,document:info})).json();
+  assert.match(created.code,/^(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])[A-Za-z0-9]{10}$/);
+  const {room,key}=JSON.parse(Buffer.from(created.token.slice(4),"base64url"));
+  const file="/rooms/"+room+"/document", resolve=()=>post("/together/v1",{op:"resolve",code:created.code});
+  assert.equal((await resolve()).status,410);
+  const put=auth=>hit(file,{method:"PUT",headers:{Authorization:"Bearer "+auth,"Content-Length":String(bytes.length)},body:bytes});
+  assert.equal((await put(key)).status,400);
+  assert.equal((await put(created.ownerKey)).status,200);
+  assert.deepEqual((await (await resolve()).json()).document,info);
+  assert.equal((await hit(file,{})).status,400);
+  assert.deepEqual(Buffer.from(await (await hit(file,{headers:{Authorization:"Bearer "+key}})).arrayBuffer()),bytes);
+  await post("/rooms/"+room+"/together/v1",{op:"destroy"},created.ownerKey);
+  assert.equal(objects.size,0); assert.equal((await resolve()).status,410);
 });

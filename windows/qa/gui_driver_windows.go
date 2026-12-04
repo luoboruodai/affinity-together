@@ -164,7 +164,7 @@ func main() {
 	}
 	if op == "dump" {
 		rows := []map[string]any{}
-		for id := 100; id <= 123; id++ {
+		for id := 100; id <= 147; id++ {
 			child, _, _ := proc("GetDlgItem").Call(h, uintptr(id))
 			if child == 0 {
 				continue

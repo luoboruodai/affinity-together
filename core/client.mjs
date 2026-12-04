@@ -1,6 +1,9 @@
 import { boardOf, diff, signature } from "./model.mjs";
 import { call, decodeInvite, serve, relayURL } from "./room.mjs";
 
+import { isRoomCode } from "./document-protocol.mjs";
+import { exportCopy, uploadCopy, receiveCopy } from "./documents.mjs";
+
 export class Session {
   constructor(host, emit) {
     this.host = host;
@@ -45,25 +48,51 @@ export class Session {
   }
   async start({ mode, name, token, address, port, transport = "direct", relayURL: configuredRelay }) {
     if (!["create", "join"].includes(mode)) throw Error("房间操作无效");
-    if (mode === "join") this.endpoint = decodeInvite(token);
-    if (mode === "create" && transport === "relay") this.relayURL = relayURL(configuredRelay);
-    this.progress("start", "readingDocument", "正在读取 Affinity 文档与预览…");
-    const snap = await this.waiting(this.host.snapshot());
+    const signal = this.abort.signal, fileRoom = mode === "create" && transport === "relay" && typeof this.host.exportDocument === "function";
+    let opened, received;
+    if (mode === "create" && transport === "relay" || mode === "join" && isRoomCode(token))
+      this.relayURL = relayURL(configuredRelay);
+    if (mode === "join" && isRoomCode(token)) {
+      this.progress("start","resolvingInvite","正在查找房间…");
+      const room = await call(this.relayURL,{op:"resolve",code:token},undefined,{signal,timeout:15000});
+      this.endpoint = decodeInvite(room.token);
+      if (this.endpoint.relayURL !== this.relayURL) throw Error("房间服务返回了不同的文档地址");
+      this.progress("start","downloadingDocument","正在接收房主的文档…");
+      received = true;
+      opened = await receiveCopy(this.host,this.endpoint,room.document,signal,() =>
+        this.progress("start","openingDocument","正在 Affinity 中打开房间文档…"));
+    } else if (mode === "join") this.endpoint = decodeInvite(token);
     this.checkActive();
+    this.progress("start","readingDocument","正在读取 Affinity 文档…");
+    const snap = await this.waiting(fileRoom || received ? this.host.snapshot({preview:false}) : this.host.snapshot());
+    this.checkActive();
+    if (opened && snap.documentId !== opened) throw Error("活动文档已切换，请重新加入房间");
     this.local = boardOf(snap);
-    // The same rendered starting spread also checks artwork that layer metadata cannot describe.
-    if (snap.preview) this.local.art = signature(snap.preview);
+    // New rooms verify the exact file bytes; legacy rooms use a spread preview.
+    if (!fileRoom && !received && snap.preview) this.local.art = signature(snap.preview);
     this.doc = snap.documentId;
     this.title = snap.title;
     this.spread = snap.spreadIndex ?? 0;
     if (mode === "create") {
       this.progress("start", "creatingRoom", transport === "relay" ? "正在建立 HTTPS 公网房间…" : "正在建立局域网房间…");
       if (transport === "relay") {
-        const created = await call(this.relayURL, { op: "create", board: this.local }, undefined, { signal: this.abort.signal });
-        this.endpoint = decodeInvite(created.token);
-        this.ownerKey = created.ownerKey;
-        this.invite = created.token;
-        this.relay = { close: () => call(this.endpoint.origin, { op: "destroy" }, this.ownerKey) };
+        let copy;
+        try {
+          if (fileRoom) {
+            this.progress("start","sharingDocument","正在准备房主的文档副本…");
+            copy = await exportCopy(this.host,snap,signal);
+          }
+          const created = await call(this.relayURL,{op:"create",board:this.local,...(copy ? {document:copy.document} : {})},undefined,{signal,timeout:15000});
+          this.endpoint = decodeInvite(created.token);
+          this.ownerKey = created.ownerKey;
+          this.relay = { close: () => call(this.endpoint.origin, { op: "destroy" }, this.ownerKey) };
+          if (copy) {
+            if (this.endpoint.relayURL !== this.relayURL || !isRoomCode(created.code)) throw Error("房间服务尚未启用文档共享");
+            this.progress("start","sharingDocument","正在上传房间文档…");
+            await uploadCopy(copy,this.endpoint,this.ownerKey,signal);
+          }
+          this.invite = copy ? created.code : created.token;
+        } finally { if (copy) await copy.remove(); }
       } else {
         this.relay = await serve(structuredClone(this.local), { address, port });
         this.invite = this.relay.token;

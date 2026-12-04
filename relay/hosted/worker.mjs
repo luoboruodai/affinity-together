@@ -1,4 +1,5 @@
 import { roomState, roomSecret, base64url, roomPoint } from "../../core/room-state.mjs";
+import { documentInfo, documentRoute, isRoomCode, makeRoomCode } from "../../core/document-protocol.mjs";
 import { validateBoard } from "../board.mjs";
 
 const lifetime = 120000;
@@ -8,18 +9,60 @@ async function digest(board) {
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify(board))));
   return Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
 }
-async function create(db, origin, rawBoard) {
-  const board = validateBoard(rawBoard), base = await digest(board);
+function internalToken(origin, room, key) {
+  return "AT2." + base64url(encoder.encode(JSON.stringify({origin, room, key})));
+}
+async function sweep(env) {
+  // Each object lives under the same random ID as its room. Retire the row
+  // only after the object is gone, so a failed storage deletion can be retried.
+  const expired = await env.DB.prepare("SELECT id FROM rooms WHERE document IS NOT NULL AND expires<=? LIMIT 100").bind(Date.now()).all();
+  if (expired.results.length) {
+    const ids = expired.results.map(row => row.id);
+    await env.BUCKET.delete(ids);
+    await env.DB.batch(ids.map(id => env.DB.prepare("DELETE FROM rooms WHERE id=? AND expires<=?").bind(id,Date.now())));
+  }
+}
+async function create(env, origin, body) {
+  const db = env.DB, board = validateBoard(body.board), base = await digest(board);
+  const doc = body.document === undefined ? null : documentInfo(body.document);
   const id = roomSecret(18), roomKey = roomSecret(), ownerKey = roomSecret();
-  const state = roomState(board, {roomKey, base}).snapshot();
+  const state = JSON.stringify(roomState(board, {roomKey, base}).snapshot());
   const now = Date.now();
-  const [, insert] = await db.batch([
-    db.prepare("DELETE FROM rooms WHERE expires <= ?").bind(now),
-    db.prepare("INSERT INTO rooms (id,invite,owner,expires,state) SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM rooms) < 100")
-      .bind(id, roomKey, ownerKey, now + lifetime, JSON.stringify(state))
-  ]);
-  if (!insert.meta.changes) throw Error("房间服务已满，请稍后再试");
-  return {ownerKey, token:"AT2." + base64url(encoder.encode(JSON.stringify({origin, room:id, key:roomKey})))};
+  if (env.BUCKET) await sweep(env);
+  for (let attempt=0; attempt<4; attempt++) {
+    const code = doc ? makeRoomCode() : null;
+    const [, insert] = await db.batch([
+      db.prepare("DELETE FROM rooms WHERE document IS NULL AND expires<=?").bind(now),
+      db.prepare("INSERT INTO rooms (id,invite,owner,expires,state,code,document) SELECT ?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM rooms)<100 ON CONFLICT(code) DO NOTHING")
+        .bind(id, roomKey, ownerKey, now + lifetime, state, code, doc && JSON.stringify(doc))
+    ]);
+    if (insert.meta.changes) return {ownerKey, token:internalToken(origin,id,roomKey), ...(code ? {code} : {})};
+    if (!doc || !(await db.prepare("SELECT id FROM rooms WHERE code=?").bind(code).first())) break;
+  }
+  throw Error("房间服务已满，请稍后再试");
+}
+async function resolve(env, origin, code) {
+  if (!isRoomCode(code)) throw closed();
+  const row = await env.DB.prepare("SELECT id,invite,document FROM rooms WHERE code=? AND ready=1 AND expires>?").bind(code,Date.now()).first();
+  if (!row) throw closed();
+  return {token:internalToken(origin,row.id,row.invite),document:JSON.parse(row.document)};
+}
+async function documentRequest(env, id, request, auth) {
+  const row = await env.DB.prepare("SELECT owner,invite,ready,document FROM rooms WHERE id=? AND expires>?").bind(id,Date.now()).first();
+  if (!row?.document) throw closed();
+  const info = JSON.parse(row.document);
+  if (request.method === "GET" && auth === row.invite && row.ready) {
+    const object = await env.BUCKET.get(id);
+    if (!object) throw closed();
+    return new Response(object.body,{headers:{"Content-Type":"application/octet-stream","Content-Length":String(info.size),"Cache-Control":"no-store"}});
+  }
+  if (request.method !== "PUT" || auth !== row.owner || !request.body || Number(request.headers.get("Content-Length")) !== info.size)
+    throw Error("文档传输凭据或大小无效");
+  if (row.ready) return Response.json({ok:true});
+  await env.BUCKET.put(id,request.body,{sha256:info.sha256});
+  const saved = await env.DB.prepare("UPDATE rooms SET ready=1,expires=? WHERE id=? AND expires>?").bind(Date.now()+lifetime,id,Date.now()).run();
+  if (!saved.meta.changes) { await env.BUCKET.delete(id); throw closed(); }
+  return Response.json({ok:true});
 }
 function restore(raw) {
   const saved = JSON.parse(raw);
@@ -67,7 +110,8 @@ async function heartbeat(db, id, body, auth) {
     ) RETURNING state,invite`)
     .bind(...values, auth, now + lifetime, id, now, ...criteria).first();
 }
-async function operate(db, id, body, auth) {
+async function operate(env, id, body, auth) {
+  const db = env.DB;
   const live = await heartbeat(db, id, body, auth);
   if (live) return responseFrom(live, body, auth);
   // Reapply structural changes only against a fresh structural version. Heartbeats
@@ -77,6 +121,7 @@ async function operate(db, id, body, auth) {
     if (!row) throw closed();
     if (body.op === "destroy" || (body.op === "leave" && auth && auth === row.owner_session)) {
       if (body.op === "destroy" && auth !== row.owner) throw Error("仅房主可以结束房间");
+      if (row.document) await env.BUCKET.delete(id);
       await db.prepare("DELETE FROM rooms WHERE id=?").bind(id).run();
       return {ok:true};
     }
@@ -139,15 +184,18 @@ export default {
     try {
       if (request.method === "GET" && ["/health", "/"].includes(url.pathname))
         return json({service:"together-relay", protocolVersion:1});
+      const auth = request.headers.get("Authorization")?.replace(/^Bearer /,"");
+      const filePath = documentRoute.exec(url.pathname);
+      if (filePath && !request.headers.has("Origin")) return await documentRequest(env,filePath[1],request,auth);
       if (request.method !== "POST" || request.headers.has("Origin") || request.headers.get("Content-Type") !== "application/json")
         return json({error:"请求无效"}, 400);
       const body = await readBody(request);
       if (!body || typeof body !== "object" || Array.isArray(body)) throw Error("请求无效");
-      if (url.pathname === "/together/v1" && body.op === "create") return json(await create(env.DB, url.origin, body.board));
+      if (url.pathname === "/together/v1" && body.op === "create") return json(await create(env, url.origin, body));
+      if (url.pathname === "/together/v1" && body.op === "resolve") return json(await resolve(env,url.origin,body.code));
       const match = /^\/rooms\/([\w-]{24})\/together\/v1$/.exec(url.pathname);
       if (!match) return json({error:"路径无效"}, 404);
-      const auth = request.headers.get("Authorization")?.replace(/^Bearer /,"");
-      return json(await operate(env.DB, match[1], body, auth));
+      return json(await operate(env, match[1], body, auth));
     } catch (error) {
       if (/D1_|SQLITE|binding|undefined is not an object|Cannot read properties/.test(error.message))
         return json({error:"房间存储暂不可用，请稍后重试"},503);

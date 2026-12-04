@@ -1,16 +1,16 @@
 # Together 房间服务
 
-0.2.6 的正式客户端内置公开服务 https://affinity-together-rooms.opalgown128.chatgpt.site 。房主点创建，来宾粘贴 AT2 令牌。两端使用相同文档副本。下列 Node 服务用于自行托管，正式公共地址运行相同房间协议的 Worker。
+0.1.0 正式版内置公网服务。房主创建房间后，来宾粘贴 10 位令牌即可下载、校验并打开房主当前文档的可编辑副本。下列 Node 服务用于自行托管，正式公共地址运行相同房间协议的 Worker。
 
 ## 公网实现
 
-`hosted/worker.mjs` 使用 D1 保存有效房间，图层属性、成员和讨论存入同一房间的状态。多端同时写入时按版本有条件提交，只有成功提交才回复成功。房主关闭时删除记录。房主失联 120 秒后所有请求均拒绝旧会话，下次建房时批量清理已过期记录。公网服务运营端可以读取协作数据。客户端仅在本机访问 Affinity。服务支持匿名创建，进入与结束房间各自需要不同的随机凭据。生产配置位于发布包 Info.plist 的 TogetherRoomService 字段。
+`hosted/worker.mjs` 使用 D1 保存有效房间，图层属性、成员和讨论存入同一房间的状态。多端同时写入时按版本有条件提交，只有成功提交才回复成功。文件储存在私有 R2 桶，以房间凭据下载，单文件限 64 MiB。房主关闭时删除文件与房间记录。房主失联 120 秒后所有请求均拒绝旧会话，下次建房时批量清理已过期记录。公网服务运营端可以读取协作数据。客户端仅在本机访问 Affinity。服务支持匿名创建，进入与结束房间各自需要不同的随机凭据。生产配置位于发布包 Info.plist 的 TogetherRoomService 字段。
 
 在工程根目录运行 `node tests/live-hosted-room.mjs https://affinity-together-rooms.opalgown128.chatgpt.site` 可使用合成图层做公网并发回归，测试会关闭自己创建的房间。可用 `TOGETHER_TEST_PUBLIC_RELAY` 给真实双文档宿主测试指定公网地址。
 
 ## 更新内置服务
 
-Sites 项目标识与 D1 绑定在 `hosted/.openai/hosting.json`。复用此项目和它的稳定域名。源代码包包含 Worker、迁移和共享协议。发布工作目录保留 `core/room-state.mjs`、`core/operations.mjs`、`relay/board.mjs` 和 `relay/hosted/worker.mjs` 的相对位置，将上述 manifest 放到根目录的 `.openai/hosting.json`，并把 `hosted/drizzle` 放到根目录的 `drizzle`。执行以下构建，随后通过 Sites 向同一项目发布。
+Sites 项目标识与 D1、R2 绑定在 `hosted/.openai/hosting.json`。复用此项目和它的稳定域名。源代码包包含 Worker、迁移和共享协议。发布工作目录保留 `core/room-state.mjs`、`core/document-protocol.mjs`、`core/operations.mjs`、`relay/board.mjs` 和 `relay/hosted/worker.mjs` 的相对位置，将上述 manifest 放到根目录的 `.openai/hosting.json`，并把 `hosted/drizzle` 放到根目录的 `drizzle`。执行以下构建，随后通过 Sites 向同一项目发布。
 
 ```sh
 bun build ./relay/hosted/worker.mjs --target browser --format esm --outfile dist/server/index.js
@@ -28,7 +28,7 @@ TOGETHER_BIND=127.0.0.1 TOGETHER_PORT=8787 \
 node relay/server.mjs
 ```
 
-代理需保留 `/together` 前缀，将 `/together/health`、`/together/together/v1` 和 `/together/rooms/*/together/v1` 原样转发至 `http://127.0.0.1:8787`。允许 JSON POST（最大 2 MiB），代理响应超时至少 10 秒；客户端单次房间请求超时为 4.5 秒。房间以短请求轮询交换数据，无需 WebSocket、SSE 或粘性升级。
+代理需保留 `/together` 前缀，将 `/together/health`、`/together/together/v1` 和 `/together/rooms/*/together/v1` 原样转发至 `http://127.0.0.1:8787`。还需转发 `/together/rooms/*/document` 的二进制 PUT 和 GET（最大 64 MiB）。允许 JSON POST（最大 2 MiB），代理响应超时至少 10 秒；客户端单次房间请求超时为 4.5 秒。房间以短请求轮询交换数据，无需 WebSocket、SSE 或粘性升级。
 
 也可直接由 Node 提供 TLS，使用部署者已持有的证书和私钥：
 
@@ -44,11 +44,11 @@ node relay/server.mjs
 
 ## 客户端设置与验证
 
-若分发自托管版本，构建前将 native/Info.plist 的 TogetherRoomService 设为自己的 HTTPS 地址。房主创建房间，应用生成 AT2 令牌。协作者只需同一原始文档副本、相同跨页和令牌，无需再输入服务地址。两端仍只访问各自的本机 Affinity MCP。
+若分发自托管版本，构建前将 native/Info.plist 的 TogetherRoomService 设为自己的 HTTPS 地址。房主创建房间，应用生成十位区分大小写的令牌。协作者只需打开 Affinity 并粘贴令牌，无需再输入服务地址。两端仍只访问各自的本机 Affinity MCP。
 
 健康端点为配置根地址加 `/health`，返回 `{"service":"together-relay","protocolVersion":1}`。必须从部署服务器外的普通网络验证健康端点，然后用两台不同网络的 Mac 进行实际建房、入房、移动写回和结束房间验收。健康检查本身不能证明文档协作成功。
 
-已有 AT1 局域网或 VPN 令牌仍能加入；内部 Session API 也保留 `transport:"direct"`。公网建房缺少有效服务配置时会提示更新客户端，绝不退回一个看似可公网加入的本机令牌。
+已有 AT1 局域网或 AT2 公网令牌仍按旧流程加入，需要匹配的本地文档；内部 Session API 也保留 `transport:"direct"`。公网建房缺少有效服务配置时会提示更新客户端，绝不退回一个看似可公网加入的本机令牌。
 
 ## 房间与数据
 

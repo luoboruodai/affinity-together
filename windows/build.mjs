@@ -1,5 +1,5 @@
 // Package the Win32 panel with the same Node host adapter used by the Mac bundle.
-import { readFile, mkdir, copyFile, cp, access } from "node:fs/promises";
+import { readFile, mkdir, copyFile, cp, access, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -20,6 +20,7 @@ await mkdir(path.join(dest,"runtime"),{recursive:true});await mkdir(resources,{r
 execFileSync("go",["build","-trimpath","-ldflags","-H windowsgui -s -w -X main.roomOrigin="+service+" -X main.waitProfile="+profile+" -X main.appVersion="+version,"-o",path.join(dest,"Together.exe"),"."],{cwd:path.join(project,"windows"),env:{...process.env,CGO_ENABLED:"0",GO111MODULE:"off",GOOS:"windows",GOARCH:"amd64"},stdio:"inherit"});
 for(const dir of ["core","host"]) await cp(path.join(project,dir),path.join(resources,dir),{recursive:true});
 await copyFile(path.join(project,"package.json"),path.join(resources,"package.json"));
+await writeFile(path.join(resources,"room-service.txt"),service+"\n");
 for(const file of ["node.exe","LICENSE"]) await copyFile(path.join(runtime,file),path.join(dest,"runtime",file));
 await copyFile(path.join(project,"examples","会合.svg"),path.join(dest,"会合.svg"));
 await copyFile(path.join(project,"windows","使用说明.md"),path.join(dest,"使用说明.md"));
