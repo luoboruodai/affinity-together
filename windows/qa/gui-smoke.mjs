@@ -155,7 +155,7 @@ try{
   run('show',app.pid);
   checks.push('Installed canvas calibrates against a CI synthetic Affinity HWND; real desktop frames show remote cursor, geometry/selection changes and comment proximity preview');
  }catch(error){await finishRecording(canvasRecorder,canvasDirectory,'canvas');canvasRecorder=null;run('show',app.pid);captureLimits.push({name:'foreground canvas input',message:error.message})}
- await guest.close();guest=null;await until(()=>button(110)?.text.includes('1 人在线'),'guest leaves');run('menu',app.pid,126,'leave');
+ await guest.close();guest=null;await until(()=>button(110)?.text.includes('1 人在线'),'guest leaves');const leaveAction=JSON.parse(run('menu',app.pid,126,'leave'));fs.writeFileSync(path.join(evidence,'owner-leave.json'),JSON.stringify({action:leaveAction,windows:JSON.parse(run('windows',app.pid)),controls:rows().map(({id,visible,enabled,rect})=>({id,visible,enabled,rect}))},null,2));
  await until(()=>button(101)?.visible,'owner returns to lobby');
  // Reverse direction, using the same current SDK fixture baseline.
  const ownerFixture=memoryHost(await fixture());owner=new Session(ownerFixture,()=>{});await owner.start({mode:'create',name:'另一端房主',transport:'relay',relayURL:service});

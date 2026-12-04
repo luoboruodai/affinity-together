@@ -183,6 +183,25 @@ func main() {
 	if h == 0 {
 		os.Exit(4)
 	}
+	if op == "windows" {
+		result := []map[string]any{}
+		proc("EnumWindows").Call(syscall.NewCallback(func(other, l uintptr) uintptr {
+			var owner uint32
+			proc("GetWindowThreadProcessId").Call(other, address(&owner))
+			if owner != pid {
+				return 1
+			}
+			name := make([]uint16, 128)
+			proc("GetClassNameW").Call(other, address(&name[0]), uintptr(len(name)))
+			visible, _, _ := proc("IsWindowVisible").Call(other)
+			var area rect
+			proc("GetWindowRect").Call(other, address(&area))
+			result = append(result, map[string]any{"class": syscall.UTF16ToString(name), "title": text(other), "visible": visible != 0, "rect": area})
+			return 1
+		}), 0)
+		json.NewEncoder(os.Stdout).Encode(result)
+		return
+	}
 	if op == "dump" {
 		rows := []map[string]any{}
 		for id := 100; id <= 147; id++ {
@@ -352,6 +371,7 @@ func main() {
 		time.Sleep(45 * time.Millisecond)
 		proc("mouse_event").Call(4, 0, 0, 0, 0)
 		opened := false
+		var popup uintptr
 		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
 			proc("EnumWindows").Call(syscall.NewCallback(func(other, l uintptr) uintptr {
 				var owner uint32
@@ -359,6 +379,11 @@ func main() {
 				name := make([]uint16, 64)
 				proc("GetClassNameW").Call(other, address(&name[0]), uintptr(len(name)))
 				if owner == pid && syscall.UTF16ToString(name) == "#32768" {
+					visible, _, _ := proc("IsWindowVisible").Call(other)
+					if visible == 0 {
+						return 1
+					}
+					popup = other
 					opened = true
 					return 0
 				}
@@ -373,45 +398,48 @@ func main() {
 			fmt.Fprintln(os.Stderr, "The visible room menu did not open after its actual pointer click")
 			os.Exit(12)
 		}
-		key := func(code uint16) {
-			for _, up := range []bool{false, true} {
-				event := struct {
-					Kind uint32
-					Pad  uint32
-					Data [32]byte
-				}{Kind: 1}
-				binary.LittleEndian.PutUint16(event.Data[:], code)
-				scan, _, _ := proc("MapVirtualKeyW").Call(uintptr(code), 0)
-				binary.LittleEndian.PutUint16(event.Data[2:], uint16(scan))
-				flags := uint32(0)
-				if code == 0x24 || code == 0x28 || code == 0x23 {
-					flags |= 1
-				}
-				if up {
-					flags |= 2
-				}
-				binary.LittleEndian.PutUint32(event.Data[4:], flags)
-				sent, _, _ := proc("SendInput").Call(1, address(&event), uintptr(unsafe.Sizeof(event)))
-				if sent != 1 {
-					fmt.Fprintln(os.Stderr, "Native menu key input was rejected")
-					os.Exit(13)
-				}
-				time.Sleep(40 * time.Millisecond)
+		info := struct {
+			Size         uint32
+			Bar          rect
+			Pad          uint32
+			Menu, Window uintptr
+			Flags, Tail  uint32
+		}{}
+		info.Size = uint32(unsafe.Sizeof(info))
+		ok, _, err := proc("GetMenuBarInfo").Call(popup, uintptr(0xfffffffffffffffc), 0, address(&info))
+		if ok == 0 || info.Menu == 0 {
+			fmt.Fprintln(os.Stderr, "Popup menu information unavailable", err)
+			os.Exit(13)
+		}
+		wanted := map[string]uintptr{"align": 112, "leave": 119, "quit": 900}[os.Args[4]]
+		count, _, _ := proc("GetMenuItemCount").Call(info.Menu)
+		chosen := -1
+		for i := 0; i < int(count); i++ {
+			item, _, _ := proc("GetMenuItemID").Call(info.Menu, uintptr(i))
+			if item == wanted {
+				chosen = i
+				break
 			}
 		}
-		key(0x24)
-		switch os.Args[4] {
-		case "align":
-		case "leave":
-			key(0x28)
-		case "quit":
-			key(0x23)
-		default:
-			key(0x1b)
-			os.Exit(2)
+		if chosen < 0 {
+			fmt.Fprintln(os.Stderr, "Requested command absent from actual menu", wanted)
+			os.Exit(14)
 		}
-		key(0x0d)
-		fmt.Print("Native room menu selected " + os.Args[4])
+		var itemBox rect
+		ok, _, err = proc("GetMenuItemRect").Call(0, info.Menu, uintptr(chosen), address(&itemBox))
+		if ok == 0 || itemBox.R <= itemBox.L || itemBox.B <= itemBox.T {
+			fmt.Fprintln(os.Stderr, "Actual menu item geometry unavailable", err)
+			os.Exit(15)
+		}
+		labelBuffer := make([]uint16, 256)
+		proc("GetMenuStringW").Call(info.Menu, uintptr(chosen), address(&labelBuffer[0]), uintptr(len(labelBuffer)), 0x400)
+		label := syscall.UTF16ToString(labelBuffer)
+		proc("SetCursorPos").Call(uintptr((itemBox.L+itemBox.R)/2), uintptr((itemBox.T+itemBox.B)/2))
+		proc("mouse_event").Call(2, 0, 0, 0, 0)
+		time.Sleep(60 * time.Millisecond)
+		proc("mouse_event").Call(4, 0, 0, 0, 0)
+		time.Sleep(180 * time.Millisecond)
+		json.NewEncoder(os.Stdout).Encode(map[string]any{"command": wanted, "position": chosen, "label": label, "rect": itemBox})
 	case "pixel":
 		if len(os.Args) < 6 {
 			os.Exit(2)
