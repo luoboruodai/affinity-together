@@ -7,22 +7,25 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 
 const directory=path.resolve(process.argv[2]);fs.mkdirSync(directory,{recursive:true});
-let revision=0,selected=[0];
+let revision=0,selected=[0],active=true,loads=0,lastLoaded="";
+const desktop=path.join(directory,"synthetic-desktop");fs.mkdirSync(desktop,{recursive:true});
 const values=[{name:'封面',x:24,y:31,width:100,height:80,visible:true},{name:'图注',x:174,y:131,width:80,height:60,visible:true}];
 const bounds={x:0,y:0,width:320,height:240};
-const nodes=values.map((v,index)=>({
+let nodes;
+function bindNodes(){nodes=values.map((v,index)=>({
  [Symbol.toStringTag]:'ShapeNode',children:{toArray:()=>[]},isEditable:true,isLocalEditable:true,
  get userDescription(){return v.name},get isVisible(){return v.visible},
  getSpreadBaseBox:()=>({...v}),isSameNode(other){return other===this},get selfSelection(){return this},index
-}));
+}));}
+bindNodes();
 const spread={children:{toArray:()=>nodes},isSameNode:other=>other===spread,getSpreadExtents:()=>bounds};
-const document={sessionUuid:'together-ci-synthetic-document',title:'Windows CI 合成文档',currentSpread:spread,spreads:{toArray:()=>[spread]},dpi:72,
+const document={saveAsPackage(file){fs.writeFileSync(file,Buffer.concat([Buffer.from([0,255,75,65]),Buffer.from(JSON.stringify(snapshot()))]))},sessionUuid:'together-ci-synthetic-document',title:'Windows CI 合成文档',currentSpread:spread,spreads:{toArray:()=>[spread]},dpi:72,
  get selection(){return {items:{toArray:()=>selected.map(i=>({node:nodes[i]}))}}},history:{get position(){return revision}},
  setLayerDescription(name,node){values[node.index].name=name;revision++;save()},
  setVisible(visible,node){values[node.index].visible=visible;revision++;save()},
  applyTransform(offset,node){values[node.index].x+=offset.x;values[node.index].y+=offset.y;revision++;save()}
 };
-function snapshot(){return {documentId:document.sessionUuid,title:document.title,bounds,layers:values.map((v,i)=>({id:'layer-'+i,parentId:null,type:'ShapeNode',locked:false,...v,supportedChanges:['name','visible','x','y']})),selected:selected.map(i=>'layer-'+i),spreadIndex:0,revision}}
+function snapshot(){return {active,loads,lastLoaded,documentId:document.sessionUuid,title:document.title,bounds,layers:values.map((v,i)=>({id:'layer-'+i,parentId:null,type:'ShapeNode',locked:false,...v,supportedChanges:['name','visible','x','y']})),selected:selected.map(i=>'layer-'+i),spreadIndex:0,revision}}
 function save(){fs.writeFileSync(path.join(directory,'fixture.json'),JSON.stringify(snapshot()))}
 save();
 const channels=new Map();
@@ -37,6 +40,8 @@ const server=http.createServer(async(req,res)=>{
   if(req.url==='/control'){
    if(Array.isArray(body.selected))selected=body.selected;
    if(body.change){Object.assign(values[body.change.index],body.change.after);revision++}
+   if(body.empty===true)active=false;
+   if(body.empty===false)active=true;
    save();res.setHeader('Content-Type','application/json');res.end(JSON.stringify(snapshot()));return;
   }
   if(!req.url?.startsWith('/messages/'))throw Error('Unknown fixture path');
@@ -47,7 +52,13 @@ const server=http.createServer(async(req,res)=>{
    if(body.params.name==='read_sdk_documentation_topic')result={content:[{type:'text',text:'CI synthetic SDK preamble'}]};
    else if(body.params.name==='execute_script'){
     const lines=[];
-    vm.runInNewContext(body.params.arguments.script,{require(name){if(name==='/document.js')return {Document:{current:document}};if(name==='/geometry.js')return {Transform:{createTranslate:(x,y)=>({x,y})}};throw Error('Unexpected SDK module')},console:{log:line=>lines.push(line)}},{timeout:2000});
+    vm.runInNewContext(body.params.arguments.script,{require(name){if(name==='/document.js')return {PackageResourcesPolicy:{None:0},Document:{get current(){return active?document:null},load(file){
+     const incoming=JSON.parse(fs.readFileSync(file).subarray(4).toString('utf8'));
+     values.splice(0,values.length,...incoming.layers.map(({name,x,y,width,height,visible})=>({name,x,y,width,height,visible})));
+     Object.assign(bounds,incoming.bounds);selected=(incoming.selected??[]).map(id=>incoming.layers.findIndex(row=>row.id===id)).filter(i=>i>=0);
+     document.title=incoming.title;document.sessionUuid='together-ci-loaded-'+randomUUID();revision=0;active=true;loads++;lastLoaded=path.basename(file);bindNodes();save();return document;
+    }}};
+    if(name==='/application.js')return {Application:{userDesktopPath:desktop}};if(name==='/geometry.js')return {Transform:{createTranslate:(x,y)=>({x,y})}};throw Error('Unexpected SDK module')},console:{log:line=>lines.push(line)}},{timeout:2000});
     result={content:[{type:'text',text:lines.join('\n')}]};
    }else throw Error('Unexpected fixture tool');
   }

@@ -17,7 +17,7 @@ var drawTextW = ui32.NewProc("DrawTextW")
 var selectGDI = gdi.NewProc("SelectObject")
 var fillRect = ui32.NewProc("FillRect")
 var brushes = map[uint32]uintptr{}
-var panelFont, smallFont, headingFont uintptr
+var panelFont, smallFont, headingFont, titleFont uintptr
 var appInstance uintptr
 var unitScale int32 = 96
 
@@ -56,11 +56,12 @@ func signed(v int32) uintptr    { return uintptr(v) }
 func dpi(v int32) int32         { return (v*unitScale + 48) / 96 }
 func rgb(r, g, b uint32) uint32 { return r | g<<8 | b<<16 }
 
-var bg = rgb(31, 32, 34)
+var bg = rgb(29, 31, 33)
 var fieldBg = rgb(44, 47, 49)
+var inputBg = rgb(36, 41, 43)
 var ink = rgb(239, 240, 239)
-var muted = rgb(172, 177, 179)
-var accent = rgb(132, 213, 191)
+var muted = rgb(176, 181, 181)
+var accent = rgb(133, 212, 186)
 
 func drawWaitArc(dc uintptr, x, y int32, angle float64, color uint32) {
 	radius := dpi(6)

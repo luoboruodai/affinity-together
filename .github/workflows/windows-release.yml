@@ -6,6 +6,10 @@ on:
         description: Test both room directions with a waiting Mac
         type: boolean
         default: false
+      verify_migration:
+        description: Install the previous public preview before the new installer
+        type: boolean
+        default: false
       verify_published:
         description: Exercise the exact EXE attached to this version's public Release
         type: boolean
@@ -75,16 +79,41 @@ jobs:
           if ($asset.digest -ne "sha256:$sha") { throw 'Published installer digest mismatch' }
           @{asset=$name;sha256=$sha;tag="v$version"} | ConvertTo-Json | Set-Content build/windows-evidence/published-installer.json
           "TOGETHER_SMOKE_RELEASE_DIR=$dest" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Install, exercise installed GUI, upgrade, uninstall
+      - name: Install the previous preview for the replacement check
+        if: inputs.verify_migration
         env:
-          TOGETHER_RUN_INTEROP: ${{ inputs.cross_system && '1' || '0' }}
-          TOGETHER_INTEROP_INVITE: ${{ inputs.cross_system && secrets.TOGETHER_INTEROP_INVITE || '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = 'Affinity-Together-0.3.1-Windows-x64-Setup.exe'
+          gh release download v0.3.1 -p $name -D $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { throw 'Could not retrieve previous release' }
+          $old = Join-Path $env:RUNNER_TEMP $name
+          if ((Get-FileHash $old).Hash -ne '33AE87DD9E1334EAA35E6269E91BF146B4C6E9A4C667E69942783919D552EDCF') { throw 'Previous installer checksum mismatch' }
+          $prior = Start-Process $old -ArgumentList '/VERYSILENT','/NORESTART' -Wait -PassThru
+          if ($prior.ExitCode) { throw 'Previous installer failed' }
+          $installed = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'Affinity Together'
+          if ($installed.DisplayVersion -ne '0.3.1') { throw 'Missing old installation' }
+      - name: Exchange documents and edits with an installed Mac
+        if: inputs.cross_system
+        env:
+          TOGETHER_INTEROP_INVITE: ${{ secrets.TOGETHER_INTEROP_INVITE }}
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $dir = if ($env:TOGETHER_SMOKE_RELEASE_DIR) { $env:TOGETHER_SMOKE_RELEASE_DIR } else { 'build/windows-release' }
+          $installer = Join-Path $dir "Affinity-Together-$version-Windows-x64-Setup.exe"
+          $result = Start-Process $installer -ArgumentList '/VERYSILENT','/NORESTART' -Wait -PassThru
+          if ($result.ExitCode) { throw 'Cross-system installer failed' }
+          $app = Join-Path $env:LOCALAPPDATA 'Programs/Affinity Together'
+          $env:TOGETHER_INSTALLED_RESOURCES = Join-Path $app 'resources'
+          & (Join-Path $app 'runtime/node.exe') tests/live-mac-windows.mjs win32 2>&1 | Tee-Object build/windows-evidence/mac-windows-interop.txt
+          if ($LASTEXITCODE) { throw 'Cross-system room verification failed' }
+      - name: Install, exercise installed GUI, upgrade, uninstall
         run: ./windows/ci.ps1 -Stage smoke
       - name: Upload installer, portable build and evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Affinity-Together-0.3.1-Windows-x64
+          name: Affinity-Together-0.1.0-Windows-x64
           if-no-files-found: error
           retention-days: 14
           path: |

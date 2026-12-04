@@ -19,15 +19,36 @@ var u = syscall.NewLazyDLL("user32.dll")
 var g = syscall.NewLazyDLL("gdi32.dll")
 
 func proc(name string) *syscall.LazyProc { return u.NewProc(name) }
-func ptr(s string) uintptr               { p, _ := syscall.UTF16PtrFromString(s); return uintptr(unsafe.Pointer(p)) }
-func address[T any](v *T) uintptr        { return uintptr(unsafe.Pointer(v)) }
-func number(s string) uintptr            { n, _ := strconv.ParseUint(s, 10, 64); return uintptr(n) }
+
+var stringsInUse [][]uint16
+
+func ptr(s string) uintptr {
+	text, err := syscall.UTF16FromString(s)
+	if err != nil {
+		panic(err)
+	}
+	stringsInUse = append(stringsInUse, text)
+	return uintptr(unsafe.Pointer(&text[0]))
+}
+
+// This probe passes addresses through LazyProc.Call wrappers. Retaining typed
+// pointers makes each native output heap-backed and live until the probe exits.
+var nativeArguments []any
+
+func address[T any](v *T) uintptr {
+	nativeArguments = append(nativeArguments, v)
+	return uintptr(unsafe.Pointer(v))
+}
+func number(s string) uintptr { n, _ := strconv.ParseUint(s, 10, 64); return uintptr(n) }
 
 type point struct{ X, Y int32 }
 type rect struct{ L, T, R, B int32 }
 
+var windowTextBuffer [8192]uint16
+
 func text(h uintptr) string {
-	buf := make([]uint16, 8192)
+	buf := windowTextBuffer[:]
+	buf[0] = 0
 	proc("SendMessageW").Call(h, 13, uintptr(len(buf)), address(&buf[0]))
 	return syscall.UTF16ToString(buf)
 }
@@ -162,9 +183,28 @@ func main() {
 	if h == 0 {
 		os.Exit(4)
 	}
+	if op == "windows" {
+		result := []map[string]any{}
+		proc("EnumWindows").Call(syscall.NewCallback(func(other, l uintptr) uintptr {
+			var owner uint32
+			proc("GetWindowThreadProcessId").Call(other, address(&owner))
+			if owner != pid {
+				return 1
+			}
+			name := make([]uint16, 128)
+			proc("GetClassNameW").Call(other, address(&name[0]), uintptr(len(name)))
+			visible, _, _ := proc("IsWindowVisible").Call(other)
+			var area rect
+			proc("GetWindowRect").Call(other, address(&area))
+			result = append(result, map[string]any{"class": syscall.UTF16ToString(name), "title": text(other), "visible": visible != 0, "rect": area})
+			return 1
+		}), 0)
+		json.NewEncoder(os.Stdout).Encode(result)
+		return
+	}
 	if op == "dump" {
 		rows := []map[string]any{}
-		for id := 100; id <= 123; id++ {
+		for id := 100; id <= 147; id++ {
 			child, _, _ := proc("GetDlgItem").Call(h, uintptr(id))
 			if child == 0 {
 				continue
@@ -319,12 +359,111 @@ func main() {
 		os.Exit(6)
 	}
 	switch op {
+	case "menu":
+		if id != 126 || len(os.Args) < 5 {
+			os.Exit(2)
+		}
+		proc("SetForegroundWindow").Call(h)
+		var button rect
+		proc("GetWindowRect").Call(child, address(&button))
+		proc("SetCursorPos").Call(uintptr((button.L+button.R)/2), uintptr((button.T+button.B)/2))
+		proc("mouse_event").Call(2, 0, 0, 0, 0)
+		time.Sleep(45 * time.Millisecond)
+		proc("mouse_event").Call(4, 0, 0, 0, 0)
+		opened := false
+		var popup uintptr
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			proc("EnumWindows").Call(syscall.NewCallback(func(other, l uintptr) uintptr {
+				var owner uint32
+				proc("GetWindowThreadProcessId").Call(other, address(&owner))
+				name := make([]uint16, 64)
+				proc("GetClassNameW").Call(other, address(&name[0]), uintptr(len(name)))
+				if owner == pid && syscall.UTF16ToString(name) == "#32768" {
+					visible, _, _ := proc("IsWindowVisible").Call(other)
+					if visible == 0 {
+						return 1
+					}
+					popup = other
+					opened = true
+					return 0
+				}
+				return 1
+			}), 0)
+			if opened {
+				break
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		if !opened {
+			fmt.Fprintln(os.Stderr, "The visible room menu did not open after its actual pointer click")
+			os.Exit(12)
+		}
+		info := struct {
+			Size         uint32
+			Bar          rect
+			Pad          uint32
+			Menu, Window uintptr
+			Flags, Tail  uint32
+		}{}
+		info.Size = uint32(unsafe.Sizeof(info))
+		ok, _, err := proc("GetMenuBarInfo").Call(popup, uintptr(0xfffffffffffffffc), 0, address(&info))
+		if ok == 0 || info.Menu == 0 {
+			fmt.Fprintln(os.Stderr, "Popup menu information unavailable", err)
+			os.Exit(13)
+		}
+		wanted := map[string]uintptr{"align": 112, "leave": 119, "quit": 900}[os.Args[4]]
+		count, _, _ := proc("GetMenuItemCount").Call(info.Menu)
+		chosen := -1
+		for i := 0; i < int(count); i++ {
+			item, _, _ := proc("GetMenuItemID").Call(info.Menu, uintptr(i))
+			if item == wanted {
+				chosen = i
+				break
+			}
+		}
+		if chosen < 0 {
+			fmt.Fprintln(os.Stderr, "Requested command absent from actual menu", wanted)
+			os.Exit(14)
+		}
+		var itemBox rect
+		ok, _, err = proc("GetMenuItemRect").Call(0, info.Menu, uintptr(chosen), address(&itemBox))
+		if ok == 0 || itemBox.R <= itemBox.L || itemBox.B <= itemBox.T {
+			fmt.Fprintln(os.Stderr, "Actual menu item geometry unavailable", err)
+			os.Exit(15)
+		}
+		labelBuffer := make([]uint16, 256)
+		proc("GetMenuStringW").Call(info.Menu, uintptr(chosen), address(&labelBuffer[0]), uintptr(len(labelBuffer)), 0x400)
+		label := syscall.UTF16ToString(labelBuffer)
+		proc("SetCursorPos").Call(uintptr((itemBox.L+itemBox.R)/2), uintptr((itemBox.T+itemBox.B)/2))
+		proc("mouse_event").Call(2, 0, 0, 0, 0)
+		time.Sleep(60 * time.Millisecond)
+		proc("mouse_event").Call(4, 0, 0, 0, 0)
+		time.Sleep(180 * time.Millisecond)
+		json.NewEncoder(os.Stdout).Encode(map[string]any{"command": wanted, "position": chosen, "label": label, "rect": itemBox})
+	case "pixel":
+		if len(os.Args) < 6 {
+			os.Exit(2)
+		}
+		var box rect
+		proc("GetWindowRect").Call(child, address(&box))
+		x, y := int32(number(os.Args[4])), int32(number(os.Args[5]))
+		if x < 0 || y < 0 || x >= box.R-box.L || y >= box.B-box.T {
+			os.Exit(9)
+		}
+		dc, _, _ := proc("GetDC").Call(0)
+		color, _, _ := g.NewProc("GetPixel").Call(dc, uintptr(box.L+x), uintptr(box.T+y))
+		proc("ReleaseDC").Call(0, dc)
+		json.NewEncoder(os.Stdout).Encode(map[string]uint32{"r": uint32(color) & 255, "g": uint32(color>>8) & 255, "b": uint32(color>>16) & 255})
 	case "set":
 		b, e := os.ReadFile(os.Args[4])
 		if e != nil {
 			panic(e)
 		}
-		send(child, 12, 0, ptr(string(b)))
+		result, _, lastError := proc("SendMessageW").Call(child, 12, 0, ptr(string(b)))
+		json.NewEncoder(os.Stdout).Encode(map[string]any{"setResult": result, "lastError": lastError.Error()})
+		if result == 0 {
+			os.Exit(11)
+		}
 	case "click":
 		enabled, _, _ := proc("IsWindowEnabled").Call(child)
 		if enabled == 0 {
@@ -333,6 +472,11 @@ func main() {
 		send(child, 0xf5, 0, 0)
 	case "get":
 		fmt.Print(text(child))
+	case "probe":
+		length := send(child, 14, 0, 0)
+		windowTextBuffer[0] = 0
+		count, _, lastError := proc("SendMessageW").Call(child, 13, uintptr(len(windowTextBuffer)), address(&windowTextBuffer[0]))
+		json.NewEncoder(os.Stdout).Encode(map[string]any{"length": length, "count": count, "lastError": lastError.Error()})
 	case "list":
 		items := []string{}
 		n := int(send(child, 0x18b, 0, 0))

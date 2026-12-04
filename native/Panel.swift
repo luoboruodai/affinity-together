@@ -221,7 +221,7 @@ struct PanelView: View {
         if joining {
           VStack(alignment: .leading, spacing: 8) {
             Text("邀请令牌").font(.callout)
-            TextField("粘贴房主分享的令牌", text: $invite).textFieldStyle(RoomFieldStyle())
+            TextField("粘贴 10 位房间令牌", text: $invite).textFieldStyle(RoomFieldStyle())
               .focused($editingInvite)
               .onChange(of: invite) { _, _ in model.inviteError = "" }
             InlineIssue(message: model.inviteError)
@@ -230,7 +230,7 @@ struct PanelView: View {
           .transition(.opacity)
         }
       }
-      SharedBody(joining ? "在 Affinity 打开同一文档的副本，粘贴房主分享的令牌即可加入。" : "创建后，复制房间令牌给协作者。双方打开同一文档的副本。", font: .systemFont(ofSize: 12), color: PanelPalette.secondary)
+      SharedBody(joining ? "打开 Affinity，粘贴令牌后将自动下载并打开房主的文档副本。" : "创建房间会分享当前文档的副本。把 10 位令牌发给协作者即可。", font: .systemFont(ofSize: 12), color: PanelPalette.secondary)
       RoomEntryAction(model: model, joining: joining,
                       allowed: !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (!joining || !invite.isEmpty)) {
         guard !model.busy else { return }

@@ -106,7 +106,11 @@ import AppKit
     overlay.updateTagHelp(labels[1], at: t.addingTimeInterval(0.90))
     precondition(visibleTip() === tip && tip?.identifier?.rawValue == "a/action")
     overlay.updateTagHelp(nil, at: t.addingTimeInterval(0.92))
-    RunLoop.current.run(until: Date().addingTimeInterval(0.16))
+    let dismissalDeadline = Date().addingTimeInterval(1)
+    while visibleTip() != nil && Date() < dismissalDeadline {
+      RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+    }
+    precondition(visibleTip() == nil, "Dismissed tooltip must close after its exit animation")
     overlay.updateTagHelp(labels[0], at: t.addingTimeInterval(1.34))
     precondition(visibleTip() == nil)
     let sample: JSONObject = ["id":"a","name":"青","action":"移动标题","cursor":["x":0.5,"y":0.5],"edits":[["text":"移动标题","time":1234.0]]]

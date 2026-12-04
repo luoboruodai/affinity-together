@@ -1,6 +1,8 @@
 // Opt-in real-host test: node tests/live-two-documents.mjs
-// Creates/changes/closes only its own unsaved documents. No UI automation.
+// Creates, changes and closes only the documents made by this test. No UI automation.
 import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
+import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHost } from "../host/index.mjs";
 import { scriptFor } from "../host/script.mjs";
@@ -10,6 +12,7 @@ import { Session } from "../core/client.mjs";
 const control = new mcp.AffinityMCP();
 const publicRelay = process.env.TOGETHER_TEST_PUBLIC_RELAY;
 const ids = [];
+let guestFile;
 const checks = [];
 const statesA = [], statesB = [];
 const productionA = createHost(), productionB = createHost();
@@ -131,8 +134,8 @@ try {
   noActiveCompanionRoom();
   await control.connect();
   await control.callTool("read_sdk_documentation_topic", { filename: "preamble" });
-  const initial = await run(`const {Document}=require('/document.js');const {Application}=require('/application.js');console.log(JSON.stringify({count:Document.all.length,version:Application.shortVersion}));`);
-  assert.equal(initial.count, 0, "Existing documents are open; live QA stopped without touching them");
+  const initial = await run(`const {Document}=require('/document.js');const {Application}=require('/application.js');console.log(JSON.stringify({existing:Document.all.map(d=>String(d.sessionUuid)),version:Application.shortVersion}));`);
+
   assert.match(initial.version, /^3\.3\.1\./);
 
   const first = await fixture(0);
@@ -145,12 +148,33 @@ try {
   await a.step(); await sync(a);
   checks.push("production A native selection, rename and fractional move published");
 
-  const second = await fixture(1);
+  let second;
+  if (publicRelay) {
+    const open = productionB.openDocument.bind(productionB);
+    productionB.openDocument = async (file, spread) => {
+      const desktop = await productionB.documentDirectory();
+      assert.equal(path.dirname(path.dirname(file)), path.join(desktop, "Affinity Together"));
+      assert.match(path.basename(path.dirname(file)), /^Room-/);
+      const id = await open(file, spread);
+      assert.ok(id && id !== first && !initial.existing.includes(id));
+      ids.push(id);
+      guestFile = file;
+      return id;
+    };
+    await b.start({ mode: "join", name: "QA B", token: a.invite, relayURL: publicRelay });
+    second = b.doc;
+    assert.ok(ids.includes(second));
+    await select(second, [1]);
+  } else {
+    second = await fixture(1);
+    const token = "AT1." + Buffer.from(JSON.stringify(a.relay.local)).toString("base64url");
+    await b.start({ mode: "join", name: "QA B", token });
+    assert.equal(b.doc, second);
+  }
   assert.notEqual(first, second);
-  const token = publicRelay ? a.invite : "AT1." + Buffer.from(JSON.stringify(a.relay.local)).toString("base64url");
-  await b.start({ mode: "join", name: "QA B", token });
-  assert.equal(b.doc, second);
-  await b.step(); await sync(b); await sync(a);
+  // Production keeps sending presence during the file download. Refresh the
+  // manually stepped owner before checking the guest's view of the room.
+  await b.step(); await sync(a); await sync(b); await sync(a);
   const copied = await productionB.snapshot({ preview: false });
   assert.equal(copied.layers[0].name, "Shared title");
   assert.equal(copied.layers[0].x, firstX);
@@ -226,4 +250,5 @@ try {
   }
   control.close();
   if (errors.length) throw new AggregateError(errors, "Failed to close an exact test document");
+  if (guestFile) await rm(path.dirname(guestFile), { recursive: true, force: true });
 }

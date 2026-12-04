@@ -231,17 +231,17 @@ import SwiftUI
     panel.setContentSize(CGSize(width: 350, height: 550))
     settle()
     let firstLaunch = try inspect()
-    check(element(firstLaunch, "粘贴房主分享的令牌", role: kAXTextFieldRole) != nil,
+    check(element(firstLaunch, "粘贴 10 位房间令牌", role: kAXTextFieldRole) != nil,
           "The first lobby screen must accept a remote invitation")
     try pressTab("创建房间")
     let create = try inspect()
     check(element(create, "HTTPS 服务地址", role: kAXTextFieldRole) == nil &&
-          element(create, "粘贴房主分享的令牌", role: kAXTextFieldRole) == nil,
+          element(create, "粘贴 10 位房间令牌", role: kAXTextFieldRole) == nil,
           "Owners create a public room with no service or token field")
     try pressTab("加入房间")
     let joining = try inspect()
     guard let nickname = element(joining, "昵称", role: kAXTextFieldRole),
-          let token = element(joining, "粘贴房主分享的令牌", role: kAXTextFieldRole),
+          let token = element(joining, "粘贴 10 位房间令牌", role: kAXTextFieldRole),
           let submit = joining.filter({ $0.role == kAXButtonRole && $0.contains("加入房间") })
             .max(by: { $0.rect.minY < $1.rect.minY }) else {
       throw NSError(domain: "RoomHeaderCheck", code: 6,
@@ -266,7 +266,7 @@ import SwiftUI
     print("JOIN nickname=\(nickname.rect) token=\(token.rect) inline=\(issue.rect) submit=\(submit.rect)")
     try pressTab("创建房间")
     let restored = try inspect()
-    check(element(restored, "粘贴房主分享的令牌", role: kAXTextFieldRole) == nil &&
+    check(element(restored, "粘贴 10 位房间令牌", role: kAXTextFieldRole) == nil &&
           element(restored, "令牌无效，请检查后重试") == nil,
           "Returning to create must remove invitation and inline feedback")
     check(!becameForeground && NSWorkspace.shared.frontmostApplication?.processIdentifier != ownPID,

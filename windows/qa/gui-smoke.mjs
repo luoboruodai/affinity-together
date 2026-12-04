@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
 import {pathToFileURL,fileURLToPath} from 'node:url';
@@ -11,7 +12,7 @@ const installed=path.resolve(process.argv[2]),evidence=path.resolve(process.argv
 const here=path.dirname(fileURLToPath(import.meta.url));
 const driver=path.join(evidence,'gui-driver.exe'),exe=path.join(installed,'Together.exe');
 const {Session}=await import(pathToFileURL(path.join(installed,'resources/core/client.mjs')));
-const {decodeInvite}=await import(pathToFileURL(path.join(installed,'resources/core/room.mjs')));
+const service=(await fs.promises.readFile(path.join(installed,'resources/room-service.txt'),'utf8')).trim();
 const checks=[],captureLimits=[];
 let app,guest,owner,mockWindow,recorder,canvasRecorder;
 const recordings=[];
@@ -22,7 +23,11 @@ function run(...args){const r=spawnSync(driver,args.map(String),{encoding:'utf8'
 function rows(){return JSON.parse(run('dump',app.pid))}
 function button(id){return rows().find(row=>row.id===id)}
 async function until(read,message,timeout=30000){const end=Date.now()+timeout;while(Date.now()<end){try{const v=await read();if(v)return v}catch(error){if(Date.now()+400>=end)throw error}await delay(160)}throw Error('Timed out: '+message)}
-async function set(id,text){const file=path.join(evidence,'input-'+id+'.txt');fs.writeFileSync(file,text);run('set',app.pid,id,file);await until(()=>run('get',app.pid,id)===text,'native edit value')}
+async function set(id,text){
+ const file=path.join(evidence,'input-'+id+'.txt');fs.writeFileSync(file,text);let setting;
+ try{setting=JSON.parse(run('set',app.pid,id,file));await until(()=>run('get',app.pid,id)===text,'native edit value '+id)}
+ catch(error){const actual=run('get',app.pid,id);fs.writeFileSync(path.join(evidence,'edit-failure.json'),JSON.stringify({id,setting,probe:JSON.parse(run('probe',app.pid,id)),expectedLength:text.length,actualLength:actual.length,actual:id===104?actual:'[room input omitted]',controls:rows().map(({id,visible,enabled,rect})=>({id,visible,enabled,rect}))},null,2));throw error}
+}
 function click(id){run('click',app.pid,id)}
 async function screen(name,pid=app.pid,mode='capture'){try{run(mode,pid,path.join(evidence,name+'.bmp'))}catch(error){captureLimits.push({name,message:error.message})}}
 async function finishRecording(process,directory,component){
@@ -37,7 +42,14 @@ async function finishRecording(process,directory,component){
  recordings.push({component,...summary,frameSpanSeconds:span,gapsFile:path.basename(directory)+'/gaps.jsonl'});
  if(summary.frames<12||span<1.5)captureLimits.push({name:component+' recording',message:`Only ${summary.frames} real frames over ${span.toFixed(3)} seconds`});
 }
-function memoryHost(snapshot){const doc=structuredClone(snapshot);return {doc,async snapshot(){return structuredClone(doc)},async apply({layerId,changes,expected}){const row=doc.layers.find(l=>l.id===layerId);assert.ok(row);for(const [key,value]of Object.entries(expected))assert.equal(row[key],value);Object.assign(row,changes);doc.revision++;return structuredClone(doc)},close(){}}}
+function memoryHost(snapshot){
+ const doc=structuredClone(snapshot),desktop=path.join(evidence,'peer-desktop');fs.mkdirSync(desktop,{recursive:true});
+ return {doc,documentDirectory:async()=>desktop,
+  async exportDocument(file,id){assert.equal(id,doc.documentId);fs.writeFileSync(file,Buffer.concat([Buffer.from([0,255,75,65]),Buffer.from(JSON.stringify(doc))]))},
+  async openDocument(file){const incoming=JSON.parse(fs.readFileSync(file).subarray(4).toString('utf8'));Object.assign(doc,incoming,{documentId:'peer-loaded-'+randomUUID()});return doc.documentId},
+  async snapshot(){return structuredClone(doc)},
+  async apply({layerId,changes,expected}){const row=doc.layers.find(l=>l.id===layerId);assert.ok(row);for(const [key,value]of Object.entries(expected))assert.equal(row[key],value);Object.assign(row,changes);doc.revision++;return structuredClone(doc)},close(){}}
+}
 async function fixture(){return (await fetch('http://127.0.0.1:6767/fixture')).json()}
 async function control(body){return (await fetch('http://127.0.0.1:6767/control',{method:'POST',body:JSON.stringify(body)})).json()}
 const mock=spawn(process.execPath,[path.join(here,'mock-affinity.mjs'),evidence],{stdio:['ignore','pipe','pipe'],windowsHide:true});
@@ -58,10 +70,9 @@ try{
  recorder.stderr.pipe(fs.createWriteStream(path.join(evidence,'native-capture.log')));
  click(102);click(107);await until(()=>button(111)?.visible,'native create room',45000);
  await screen('03-created');
- click(111);const token=await until(()=>{const t=run('copy',app.pid);return t.startsWith('AT2.')?t:null},'copy invitation');
- const service=decodeInvite(token).relayURL;
- const guestHost=memoryHost(await fixture());guestHost.doc.selected=['layer-1'];
- guest=new Session(guestHost,()=>{});await guest.start({mode:'join',name:'远端 CI',token});
+ click(111);const token=await until(()=>{const t=run('copy',app.pid);return /^[A-Za-z0-9]{10}$/.test(t)&&/[A-Z]/.test(t)&&/[a-z]/.test(t)&&/[0-9]/.test(t)?t:null},'copy invitation');
+ assert.equal(token.length,10);
+ const guestHost=memoryHost(await fixture());guest=new Session(guestHost,()=>{});await guest.start({mode:'join',name:'远端 CI',token,relayURL:service});guestHost.doc.selected=[guestHost.doc.layers[1].id];
  await until(()=>button(110)?.text.includes('2 人在线'),'second member');
  checks.push('Installed EXE creates the built-in HTTPS room and a separate client joins its copied token');
  click(114);await set(117,'Windows 安装后发言');click(118);
@@ -82,7 +93,17 @@ try{
  await guest.say('reply','远端回复该评论',root.id);
  await guest.say('reaction','👍',root.id);
  await until(()=>run('list',app.pid,116).includes('Windows 图层评论'),'comment row');
- run('select',app.pid,116,0);
+ await until(()=>button(125)?.text.includes('1 条未读'),'own-discussion reply notification');
+ await until(()=>button(134)?.visible,'reply card appears within room');
+ await delay(400);
+ await until(()=>{const color=JSON.parse(run('pixel',app.pid,134,5,48));return color.r===44&&color.g===47&&color.b===49},'reply card actually paints above scrolling list');
+ await screen('09-reply-notice');
+ await screen('09-reply-notice-desktop',app.pid,'desktop');
+ click(125);await until(()=>button(129)?.visible,'reply history opens');
+ assert.ok(run('list',app.pid,129).includes('远端回复该评论'));
+ run('select',app.pid,129,0);
+ await until(()=>button(125)?.text.includes('0 条未读'),'opening reply marks discussion read');
+ checks.push('Actual bell, in-room reply card and history open the matching discussion and clear unread state');
  await until(()=>run('list',app.pid,116).includes('远端回复该评论'),'thread opens from actual native list');
  await screen('05-comment-thread');
  checks.push('Installed comment form creates anchored thread; native row opens replies and reaction aggregates');
@@ -116,8 +137,8 @@ try{
    await until(async()=>Math.abs((await fixture()).layers[1].x-guestHost.doc.layers[1].x)<.001,'recorded remote move');
    await delay(350);
   }
-  guestHost.doc.selected=['layer-0'];event('Remote selection changes to first layer');await delay(700);
-  guestHost.doc.selected=['layer-0','layer-1'];event('Remote selection includes both layers');await delay(700);
+  guestHost.doc.selected=[guestHost.doc.layers[0].id];event('Remote selection changes to first layer');await delay(700);
+  guestHost.doc.selected=guestHost.doc.layers.map(row=>row.id);event('Remote selection includes both layers');await delay(700);
   const overlays=()=>JSON.parse(run('overlays',app.pid));
   const pin=await until(()=>overlays().find(row=>row.title==='Together pin'&&row.visible),'actual comment pin HWND');
   run('hover',mockWindow.pid,(pin.rect.L+pin.rect.R)>>1,(pin.rect.T+pin.rect.B)>>1);event('Local pointer approaches actual comment pin');
@@ -134,15 +155,16 @@ try{
   run('show',app.pid);
   checks.push('Installed canvas calibrates against a CI synthetic Affinity HWND; real desktop frames show remote cursor, geometry/selection changes and comment proximity preview');
  }catch(error){await finishRecording(canvasRecorder,canvasDirectory,'canvas');canvasRecorder=null;run('show',app.pid);captureLimits.push({name:'foreground canvas input',message:error.message})}
- await guest.close();guest=null;await until(()=>button(110)?.text.includes('1 人在线'),'guest leaves');click(119);
+ await guest.close();guest=null;await until(()=>button(110)?.text.includes('1 人在线'),'guest leaves');const leaveAction=JSON.parse(run('menu',app.pid,126,'leave'));fs.writeFileSync(path.join(evidence,'owner-leave.json'),JSON.stringify({action:leaveAction,windows:JSON.parse(run('windows',app.pid)),controls:rows().map(({id,visible,enabled,rect})=>({id,visible,enabled,rect}))},null,2));
  await until(()=>button(101)?.visible,'owner returns to lobby');
  // Reverse direction, using the same current SDK fixture baseline.
- owner=new Session(memoryHost(await fixture()),()=>{});await owner.start({mode:'create',name:'另一端房主',transport:'relay',relayURL:service});
+ const ownerFixture=memoryHost(await fixture());owner=new Session(ownerFixture,()=>{});await owner.start({mode:'create',name:'另一端房主',transport:'relay',relayURL:service});
+ await control({empty:true});assert.equal((await fixture()).active,false);
  click(101);await set(106,owner.invite);click(107);await until(()=>button(111)?.visible,'installed GUI joins remote-created token',45000);
  await until(()=>button(110)?.text.includes('2 人在线'),'reverse room membership');
  await screen('07-native-joined');
- checks.push('Installed native application also joins a token created by a separate owner client');
- click(119);await until(()=>button(101)?.visible,'native guest leaves');await owner.close();owner=null;
+ assert.ok((await fixture()).loads>0);assert.ok((await fixture()).lastLoaded.endsWith('.afpackage'));checks.push('Installed native application starts without an active document and downloads/opens the owner file through its ten-character token');
+ run('menu',app.pid,126,'leave');await until(()=>button(101)?.visible,'native guest leaves');await owner.close();owner=null;
  checks.push('Both owner and guest leave through native UI and their room sessions close');
 }finally{
  await finishRecording(canvasRecorder,canvasDirectory,'canvas');canvasRecorder=null;

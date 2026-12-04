@@ -2,10 +2,11 @@
 import http from "node:http";
 import https from "node:https";
 import { readFile } from "node:fs/promises";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { createRoom, relayURL } from "../core/room.mjs";
 
+import { documentInfo, documentRoute, isRoomCode, makeRoomCode, maxDocumentBytes } from "../core/document-protocol.mjs";
 import { validateBoard } from "./board.mjs";
 
 const secret = size => randomBytes(size).toString("base64url");
@@ -27,6 +28,30 @@ export async function serveRelay({ publicURL, bind = "127.0.0.1", port = 0, tls,
       if (req.method === "GET" && req.url === prefix + "/health") {
         res.end(JSON.stringify({ service: "together-relay", protocolVersion: 1 })); return;
       }
+      const auth = req.headers.authorization?.replace(/^Bearer /, "");
+      const file = req.url.startsWith(prefix + "/") && documentRoute.exec(req.url.slice(prefix.length));
+      if (file && !req.headers.origin) {
+        const room = rooms.get(file[1]);
+        if (!room?.document) throw ended();
+        if (req.method === "GET" && auth === room.roomKey && room.bytes) {
+          res.setHeader("Content-Type","application/octet-stream");
+          res.setHeader("Content-Length",String(room.bytes.length)); res.end(room.bytes); return;
+        }
+        if (req.method !== "PUT" || auth !== room.ownerKey || Number(req.headers["content-length"]) !== room.document.size)
+          throw Error("文档传输凭据或大小无效");
+        if (!room.bytes) {
+          const parts=[]; let size=0;
+          for await (const block of req) {
+            size+=block.length; if (size>room.document.size) throw Error("房间文档大小不符"); parts.push(block);
+          }
+          const bytes=Buffer.concat(parts);
+          if (size!==room.document.size || createHash("sha256").update(bytes).digest("hex")!==room.document.sha256)
+            throw Error("房间文档校验失败");
+          if (!rooms.has(file[1]) || now()-room.seen>ownerTimeout) throw ended();
+          room.bytes=bytes; room.seen=now();
+        }
+        res.end(JSON.stringify({ok:true})); return;
+      }
       if (req.method !== "POST" || req.headers.origin || req.headers["content-type"] !== "application/json")
         throw Error("请求无效");
       const chunks = []; let size = 0;
@@ -37,14 +62,25 @@ export async function serveRelay({ publicURL, bind = "127.0.0.1", port = 0, tls,
       }
       const body = JSON.parse(Buffer.concat(chunks).toString());
       if (!body || typeof body !== "object" || Array.isArray(body)) throw Error("请求无效");
-      const auth = req.headers.authorization?.replace(/^Bearer /, "");
       let result;
       if (req.url === prefix + "/together/v1" && body.op === "create") {
         if (rooms.size >= maxRooms) throw Error("中继房间已满，请稍后再试");
         const room = createRoom(validateBoard(body.board));
         const id = secret(18), ownerKey = secret(24);
-        rooms.set(id, { ...room, ownerKey, seen: now(), ownerSession: null });
-        result = { token: "AT2." + Buffer.from(JSON.stringify({ origin, room: id, key: room.roomKey })).toString("base64url"), ownerKey };
+        const document=body.document===undefined ? null : documentInfo(body.document);
+        let code;
+        if (document) {
+          const allocated=[...rooms.values()].reduce((n,r)=>n+(r.document?.size??0),0);
+          if (allocated+document.size>4*maxDocumentBytes) throw Error("中继文档存储已满");
+          do { code=makeRoomCode(); } while ([...rooms.values()].some(r=>r.code===code));
+        }
+        const token= "AT2." + Buffer.from(JSON.stringify({ origin, room: id, key: room.roomKey })).toString("base64url");
+        rooms.set(id,{...room,ownerKey,seen:now(),ownerSession:null,code,document,token});
+        result={token,ownerKey,...(code?{code}:{})};
+      } else if (req.url===prefix+"/together/v1" && body.op==="resolve") {
+        const found=isRoomCode(body.code) && [...rooms.values()].find(r=>r.code===body.code && r.bytes);
+        if (!found) throw ended();
+        result={token:found.token,document:found.document};
       } else {
         const path = req.url?.slice(prefix.length).match(/^\/rooms\/([\w-]{24})\/together\/v1$/);
         if (!req.url?.startsWith(prefix + "/") || !path) throw Error("请求路径无效");
