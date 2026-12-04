@@ -88,6 +88,7 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 		return true
 	}
 	if id == toastID {
+		fill(dc, r, bg)
 		rounded(dc, r, fieldBg, dpi(12))
 		label(dc, "✓  已复制房间令牌", &r, panelFont, ink, 0x25)
 		return true
@@ -99,6 +100,7 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 			return true
 		}
 		n := cards[i]
+		fill(dc, r, bg)
 		rounded(dc, r, fieldBg, dpi(12))
 		canAvatar(dc, map[string]any{"name": n.author, "color": n.color}, dpi(12), dpi(12), dpi(24))
 		title := uiRect{dpi(44), dpi(10), r.R - dpi(36), dpi(32)}
