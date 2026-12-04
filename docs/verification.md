@@ -19,3 +19,6 @@ The recording shows a real Affinity spread, native comment windows and the syste
 The optional Windows release workflow check pairs an installed Mac client runtime with the installed Windows runtime on GitHub. Both use disposable in-memory layers and the public HTTPS service. Each platform creates a room and joins the other platform's room. The test checks replies, cursor position, selection and layer translation. Its evidence is in the workflow step log and the artifact's mac-windows-interop.txt file when the check runs. The Windows GUI and Affinity host coverage are described above.
 
 可选跨网检查在 Mac 和 GitHub 的原生 Windows 机器之间运行。两个安装包里的协作核心使用一次性测试图层。两端依次担任房主和来宾，在公网中继上核对讨论与操作同步。
+
+
+In the [0.3.1 cross-network run](https://github.com/luoboruodai/affinity-together/actions/runs/47285859612), the Mac and Windows installed runtimes exchanged room tokens, comments, replies, cursor coordinates, selection and a layer move. The [published-installer replay](https://github.com/luoboruodai/affinity-together/actions/runs/47287748376) verified the released EXE by digest and installed it on Windows build 26100. The panel recording contains 42 samples over 5.12 seconds. The separate test canvas contains 64 samples over 7.85 seconds, with the panel hidden. Both captures completed without missed samples.

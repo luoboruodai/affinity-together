@@ -8,6 +8,8 @@ Work on matching copies of an Affinity document with up to eight people. Share a
 
 [Watch the 12-second Mac canvas recording](https://github.com/luoboruodai/affinity-together/releases/download/v0.3.1/Affinity-Together-0.3.1-macOS-Canvas.mp4) · [Windows build and install checks](https://github.com/luoboruodai/affinity-together/actions/workflows/windows-release.yml)
 
+Windows recordings from the installed EXE　[Native collaboration panel](https://github.com/luoboruodai/affinity-together/releases/download/v0.3.1/Affinity-Together-0.3.1-Windows-Panel.mp4) · [Canvas in the synthetic host](https://github.com/luoboruodai/affinity-together/releases/download/v0.3.1/Affinity-Together-0.3.1-Windows-Test-Canvas.mp4)
+
 ## Install
 
 | Platform | Installer |
