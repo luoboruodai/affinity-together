@@ -39,4 +39,5 @@ if ($Stage -eq 'build') {
   Get-ChildItem $release -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" } | Set-Content (Join-Path $release 'SHA256SUMS.txt')
   exit 0
 }
+if ($env:TOGETHER_SMOKE_RELEASE_DIR) { $release = $env:TOGETHER_SMOKE_RELEASE_DIR }
 & "$PSScriptRoot/qa/installed-smoke.ps1" -Project $project -Evidence $evidence -Release $release

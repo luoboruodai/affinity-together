@@ -6,6 +6,10 @@ on:
         description: Test both room directions with a waiting Mac
         type: boolean
         default: false
+      verify_published:
+        description: Exercise the exact EXE attached to this version's public Release
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -54,6 +58,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native Windows tests failed' }
       - name: Build release and per-user installer
         run: ./windows/ci.ps1 -Stage build
+      - name: Fetch the published installer for repeat verification
+        if: inputs.verify_published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $name = "Affinity-Together-$version-Windows-x64-Setup.exe"
+          $dest = Join-Path $env:GITHUB_WORKSPACE 'build/published-installer'
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          gh release download "v$version" -R $env:GITHUB_REPOSITORY -p $name -D $dest
+          if ($LASTEXITCODE -ne 0) { throw 'Published installer download failed' }
+          $release = gh release view "v$version" -R $env:GITHUB_REPOSITORY --json assets | ConvertFrom-Json
+          $asset = $release.assets | Where-Object name -eq $name
+          $sha = (Get-FileHash (Join-Path $dest $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($asset.digest -ne "sha256:$sha") { throw 'Published installer digest mismatch' }
+          @{asset=$name;sha256=$sha;tag="v$version"} | ConvertTo-Json | Set-Content build/windows-evidence/published-installer.json
+          "TOGETHER_SMOKE_RELEASE_DIR=$dest" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Install, exercise installed GUI, upgrade, uninstall
         env:
           TOGETHER_RUN_INTEROP: ${{ inputs.cross_system && '1' || '0' }}
@@ -69,3 +90,15 @@ jobs:
           path: |
             build/windows-release/*
             build/windows-evidence/**
+      - name: Upload the screen recording frames separately
+        if: always() && inputs.verify_published
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-windows-ui-captures
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            build/windows-evidence/*frames/**
+            build/windows-evidence/*.json
+            build/windows-evidence/*.png
+            build/windows-evidence/*capture*.log

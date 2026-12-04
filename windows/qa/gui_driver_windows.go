@@ -52,10 +52,37 @@ func send(h uintptr, msg uint32, w, l uintptr) uintptr {
 	return v
 }
 func screenshot(h uintptr, dest string, desktop bool) error {
+	mode := "window"
+	if desktop {
+		mode = "desktop"
+	}
+	return capturePixels(h, dest, mode)
+}
+
+// Desktop fallback is restricted to the foreground panel's own client bounds.
+// Hidden or covered windows produce explicit gaps rather than unrelated pixels.
+func panelFrame(h uintptr, dest string) (string, error) {
+	visible, _, _ := proc("IsWindowVisible").Call(h)
+	if visible == 0 {
+		return "", fmt.Errorf("panel hidden")
+	}
+	if err := capturePixels(h, dest, "window"); err == nil {
+		return "PrintWindow", nil
+	}
+	foreground, _, _ := proc("GetForegroundWindow").Call()
+	if foreground != h {
+		return "", fmt.Errorf("window capture unavailable and panel not foreground")
+	}
+	if err := capturePixels(h, dest, "client-desktop"); err != nil {
+		return "", err
+	}
+	return "desktop-client-fallback", nil
+}
+func capturePixels(h uintptr, dest string, mode string) error {
 	var r rect
 	proc("GetClientRect").Call(h, address(&r))
 	w, hg := r.R, r.B
-	if desktop {
+	if mode == "desktop" {
 		proc("GetWindowRect").Call(h, address(&r))
 		w, hg = r.R-r.L, r.B-r.T
 	}
@@ -82,7 +109,12 @@ func screenshot(h uintptr, dest string, desktop bool) error {
 		g.NewProc("DeleteObject").Call(bitmap)
 		g.NewProc("DeleteDC").Call(dc)
 	}()
-	if desktop {
+	if mode != "window" {
+		if mode == "client-desktop" {
+			origin := point{}
+			proc("ClientToScreen").Call(h, address(&origin))
+			r.L, r.T = origin.X, origin.Y
+		}
 		source, _, _ := proc("GetDC").Call(0)
 		g.NewProc("BitBlt").Call(dc, 0, 0, uintptr(w), uintptr(hg), source, uintptr(r.L), uintptr(r.T), 0x40cc0020)
 		proc("ReleaseDC").Call(0, source)
@@ -100,7 +132,7 @@ func screenshot(h uintptr, dest string, desktop bool) error {
 		}
 	}
 	if !varied {
-		return fmt.Errorf("PrintWindow returned uniform pixels")
+		return fmt.Errorf("%s returned uniform pixels", mode)
 	}
 	header := make([]byte, 54)
 	header[0] = 'B'
@@ -153,27 +185,75 @@ func main() {
 		}
 		return
 	}
-	if op == "record" {
+	if op == "record" || op == "record-desktop" {
 		dir := os.Args[3]
 		os.MkdirAll(dir, 0755)
 		start := time.Now()
-		count := 0
+		count, attempts, gaps := 0, 0, 0
+		sources := map[string]int{}
 		file, _ := os.Create(dir + "/frames.jsonl")
+		gapFile, _ := os.Create(dir + "/gaps.jsonl")
 		defer file.Close()
-		for count < 1600 {
+		defer gapFile.Close()
+		for attempts < 1600 {
 			if _, err := os.Stat(dir + "/stop"); err == nil {
 				break
 			}
 			dest := fmt.Sprintf("%s/%05d.bmp", dir, count)
-			if err := screenshot(h, dest, false); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				break
+			source := "desktop-window-bounds"
+			var err error
+			if op == "record-desktop" {
+				err = screenshot(h, dest, true)
+			} else {
+				source, err = panelFrame(h, dest)
 			}
-			json.NewEncoder(file).Encode(map[string]any{"frame": count, "seconds": time.Since(start).Seconds()})
-			count++
-			time.Sleep(time.Until(start.Add(time.Duration(count) * 125 * time.Millisecond)))
+			elapsed := time.Since(start).Seconds()
+			if err != nil {
+				gaps++
+				json.NewEncoder(gapFile).Encode(map[string]any{"attempt": attempts, "seconds": elapsed, "reason": err.Error()})
+			} else {
+				json.NewEncoder(file).Encode(map[string]any{"frame": count, "seconds": elapsed, "source": source})
+				sources[source]++
+				count++
+			}
+			attempts++
+			time.Sleep(time.Until(start.Add(time.Duration(attempts) * 125 * time.Millisecond)))
 		}
-		fmt.Printf("frames %d\n", count)
+		summary, _ := json.MarshalIndent(map[string]any{"frames": count, "attempts": attempts, "gaps": gaps, "seconds": time.Since(start).Seconds(), "sources": sources, "mode": op}, "", "  ")
+		os.WriteFile(dir+"/capture-summary.json", summary, 0644)
+		fmt.Printf("frames %d gaps %d\n", count, gaps)
+		if count == 0 {
+			os.Exit(5)
+		}
+		return
+	}
+	if op == "overlays" {
+		rows := []map[string]any{}
+		cb := syscall.NewCallback(func(other, unused uintptr) uintptr {
+			var owner uint32
+			proc("GetWindowThreadProcessId").Call(other, address(&owner))
+			name := make([]uint16, 128)
+			proc("GetClassNameW").Call(other, address(&name[0]), uintptr(len(name)))
+			if owner == pid && syscall.UTF16ToString(name) == "TogetherCanvasOverlay" {
+				var area rect
+				proc("GetWindowRect").Call(other, address(&area))
+				visible, _, _ := proc("IsWindowVisible").Call(other)
+				rows = append(rows, map[string]any{"title": text(other), "rect": area, "visible": visible != 0})
+			}
+			return 1
+		})
+		proc("EnumWindows").Call(cb, 0)
+		json.NewEncoder(os.Stdout).Encode(rows)
+		return
+	}
+	if op == "hover" {
+		x, y := int32(number(os.Args[3])), int32(number(os.Args[4]))
+		var area rect
+		proc("GetWindowRect").Call(h, address(&area))
+		if x < area.L || x >= area.R || y < area.T || y >= area.B {
+			os.Exit(9)
+		}
+		proc("SetCursorPos").Call(uintptr(x), uintptr(y))
 		return
 	}
 	if op == "paper" {
