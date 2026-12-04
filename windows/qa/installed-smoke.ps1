@@ -12,7 +12,7 @@ function Run-Installer {
 Run-Installer
 $exe=Join-Path $target 'Together.exe'
 if (-not (Test-Path $exe)) {throw 'Per-user application was not installed'}
-$registry=Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall | Get-ItemProperty | Where-Object {$_.DisplayName -eq 'Affinity Together'}
+$registry=Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall | Get-ItemProperty | Where-Object {$_.PSObject.Properties.Name -contains 'DisplayName' -and $_.DisplayName -eq 'Affinity Together'}
 if (-not $registry -or $registry.DisplayVersion -ne $version) {throw 'Per-user uninstall registration/version is missing'}
 $bundled=Join-Path $target 'runtime/node.exe'
 if ((Get-FileHash $bundled).Hash -ne (Get-FileHash (Join-Path $Project 'build/Together Windows Entry/runtime/node.exe')).Hash) {throw 'Bundled runtime differs after installation'}
@@ -38,7 +38,7 @@ if ($result.ExitCode -ne 0) {throw 'Uninstaller failed'}
 $until=(Get-Date).AddSeconds(15)
 while ((Test-Path $exe) -and (Get-Date) -lt $until) {Start-Sleep -Milliseconds 200}
 if (Test-Path $exe) {throw 'Installed application remains after uninstall'}
-$remaining=Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall | Get-ItemProperty | Where-Object {$_.DisplayName -eq 'Affinity Together'}
+$remaining=Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall | Get-ItemProperty | Where-Object {$_.PSObject.Properties.Name -contains 'DisplayName' -and $_.DisplayName -eq 'Affinity Together'}
 if ($remaining) {throw 'Uninstall registration remains'}
 $shortcut=Join-Path $env:APPDATA 'Microsoft/Windows/Start Menu/Programs/Affinity Together.lnk'
 if (Test-Path $shortcut) {throw 'Start Menu shortcut remains after uninstall'}

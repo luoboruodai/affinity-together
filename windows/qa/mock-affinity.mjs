@@ -54,5 +54,5 @@ const server=http.createServer(async(req,res)=>{
   res.setHeader('Content-Type','application/json');res.end(JSON.stringify({jsonrpc:'2.0',id:body.id,result}));
  }catch(error){res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({error:String(error.message)}))}
 });
-server.listen(6767,'127.0.0.1',()=>fs.writeFileSync(path.join(directory,'mock-ready.json'),JSON.stringify({pid:process.pid,url:'http://127.0.0.1:6767',scope:'Synthetic SDK model only; real Windows Affinity is not installed'})));
+server.listen(process.env.TOGETHER_CI_MCP_PORT===undefined?6767:Number(process.env.TOGETHER_CI_MCP_PORT),'127.0.0.1',()=>fs.writeFileSync(path.join(directory,'mock-ready.json'),JSON.stringify({pid:process.pid,url:'http://127.0.0.1:'+server.address().port,scope:'Synthetic SDK model only; real Windows Affinity is not installed'})));
 for(const sig of ['SIGTERM','SIGINT'])process.once(sig,()=>{for(const stream of channels.values())stream.end();server.close();process.exit(0)});

@@ -22,6 +22,7 @@ DisableProgramGroupPage=yes
 DisableDirPage=auto
 OutputDir={#OutputDir}
 OutputBaseFilename=Affinity-Together-{#AppVersion}-Windows-x64-Setup
+UninstallDisplayName=Affinity Together
 UninstallDisplayIcon={app}\Together.exe
 Compression=lzma2
 SolidCompression=yes
