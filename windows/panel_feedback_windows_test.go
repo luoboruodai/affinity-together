@@ -56,7 +56,8 @@ func TestNativePanelParityControlsAndDiscussionReadState(t *testing.T) {
 	defer func() { ui = saved }()
 	appInstance, _, _ = kernel.NewProc("GetModuleHandleW").Call(0)
 	name := ptr("TogetherPanelParityTest")
-	wc := uiClass{Proc: syscall.NewCallback(panelProc), Instance: appInstance, Background: brush(bg), Name: name}
+	classBg, _, _ := gdi.NewProc("CreateSolidBrush").Call(uintptr(bg))
+	wc := uiClass{Proc: syscall.NewCallback(panelProc), Instance: appInstance, Background: classBg, Name: name}
 	wc.Size = uint32(unsafe.Sizeof(wc))
 	ui32.NewProc("RegisterClassExW").Call(addr(&wc))
 	panelFont = makeFont(13, 400)
@@ -196,10 +197,13 @@ func TestWindowsPaletteAndAvatarsMatchMacDarkSpec(t *testing.T) {
 	}{Size: 40, Width: 32, Height: 32, Planes: 1, BitCount: 32}
 	var bits unsafe.Pointer
 	bmp, _, _ := gdi.NewProc("CreateDIBSection").Call(dc, addr(&header), 0, addr(&bits), 0, 0)
-	if bmp == 0 {
+	if bmp == 0 || bits == nil {
 		t.Fatal("DIB unavailable")
 	}
 	old, _, _ := selectGDI.Call(dc, bmp)
+	if old == 0 {
+		t.Fatal("SelectObject(DIB) failed")
+	}
 	defer func() { selectGDI.Call(dc, old); gdi.NewProc("DeleteObject").Call(bmp) }()
 	priorSmallBold := smallBoldFont
 	priorPanelBold := panelBoldFont
@@ -212,7 +216,13 @@ func TestWindowsPaletteAndAvatarsMatchMacDarkSpec(t *testing.T) {
 		panelBoldFont = priorPanelBold
 	}()
 	fill(dc, uiRect{0, 0, 32, 32}, bg)
+	gdi.NewProc("GdiFlush").Call()
+	bgPx, _, _ := gdi.NewProc("GetPixel").Call(dc, 0, 0)
+	if uint32(bgPx) != bg {
+		t.Fatalf("fill did not paint bg on DIB: got %x want %x", bgPx, bg)
+	}
 	drawAvatar(dc, map[string]any{"name": "林青", "color": "#7862F4"}, 4, 4, 24, 0, 0)
+	gdi.NewProc("GdiFlush").Call()
 	px, _, _ := gdi.NewProc("GetPixel").Call(dc, 3, 16)
 	if uint32(px) != bg {
 		t.Fatalf("panel avatar drew unexpected outer ring pixel: %x (want bg %x)", px, bg)
@@ -222,6 +232,7 @@ func TestWindowsPaletteAndAvatarsMatchMacDarkSpec(t *testing.T) {
 		t.Fatalf("panel avatar did not fill member color: %x", inner)
 	}
 	rounded(dc, uiRect{2, 2, 30, 30}, fieldBg, 8)
+	gdi.NewProc("GdiFlush").Call()
 	edge, _, _ := gdi.NewProc("GetPixel").Call(dc, 16, 2)
 	if uint32(edge) != fieldBg {
 		t.Fatalf("rounded rect drew unexpected border pixel: %x (want %x)", edge, fieldBg)
