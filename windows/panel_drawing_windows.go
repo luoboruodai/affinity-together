@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"time"
 )
@@ -43,30 +44,47 @@ func paintChat(dc uintptr, r uiRect, mine bool, alpha float64, viewport int32) {
 }
 func drawBell(dc uintptr, r uiRect, unread bool) {
 	cx, cy := (r.L+r.R)/2, (r.T+r.B)/2
-	pen, _, _ := gdi.NewProc("CreatePen").Call(0, signed(dpi(1)), uintptr(muted))
+	pen, _, _ := gdi.NewProc("CreatePen").Call(0, signed(max(int32(1), dpi(1))), uintptr(ink))
 	oldPen, _, _ := selectGDI.Call(dc, pen)
 	hollow, _, _ := gdi.NewProc("GetStockObject").Call(5)
 	oldBrush, _, _ := selectGDI.Call(dc, hollow)
 	gdi.NewProc("RoundRect").Call(dc, signed(cx-dpi(5)), signed(cy-dpi(7)), signed(cx+dpi(5)), signed(cy+dpi(4)), signed(dpi(8)), signed(dpi(8)))
-	gdi.NewProc("MoveToEx").Call(dc, signed(cx-dpi(7)), signed(cy+dpi(5)), 0)
-	gdi.NewProc("LineTo").Call(dc, signed(cx+dpi(7)), signed(cy+dpi(5)))
+	gdi.NewProc("MoveToEx").Call(dc, signed(cx-dpi(7)), signed(cy+dpi(4)), 0)
+	gdi.NewProc("LineTo").Call(dc, signed(cx+dpi(7)), signed(cy+dpi(4)))
 	selectGDI.Call(dc, oldBrush)
 	selectGDI.Call(dc, oldPen)
 	gdi.NewProc("DeleteObject").Call(pen)
-	rounded(dc, uiRect{cx - dpi(1), cy + dpi(7), cx + dpi(2), cy + dpi(9)}, muted, dpi(2))
+	rounded(dc, uiRect{cx - dpi(1), cy + dpi(6), cx + dpi(2), cy + dpi(8)}, ink, dpi(2))
 	if unread {
-		rounded(dc, uiRect{r.R - dpi(7), r.T + dpi(3), r.R - dpi(1), r.T + dpi(9)}, accent, dpi(3))
+		drawCircle(dc, r.R-dpi(8), r.T+dpi(4), dpi(6), accent, 0, 0)
 	}
 }
 func (p *panel) drawFeedback(d *uiDraw) bool {
 	id, dc, r := int(d.ID), d.DC, d.Box
 	if id == statusID {
 		fill(dc, r, bg)
+		text := getText(d.Window)
+		if text == "" {
+			return true
+		}
+		isErr := p.issue != "" || p.errors[p.key()] != "" || p.reactionFail != nil
 		color := muted
-		if p.issue != "" || p.errors[p.key()] != "" || p.reactionFail != nil {
+		if isErr {
 			color = rgb(230, 155, 76)
 		}
-		label(dc, getText(d.Window), &r, smallFont, color, 0x10|0x8000)
+		tr := r
+		if isErr {
+			drawWarnIcon(dc, r.L+dpi(7), r.T+dpi(9), color)
+			tr.L += dpi(18)
+		} else if p.joined && p.tab == "comments" && p.thread == 0 && p.status == "" && !p.closed && !p.recovering {
+			drawLayersIcon(dc, r.L+dpi(7), (r.T+r.B)/2, muted)
+			tr.L += dpi(20)
+		}
+		flags := uint32(0x10 | 0x8000)
+		if p.joined && !isErr {
+			flags = 0x24 | 0x8000
+		}
+		label(dc, text, &tr, smallFont, color, flags)
 		return true
 	}
 	if id == historyID {
@@ -78,7 +96,7 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 		fill(dc, r, bg)
 		cx, cy := (r.L+r.R)/2, (r.T+r.B)/2
 		for _, x := range []int32{cx - dpi(5), cx, cx + dpi(5)} {
-			rounded(dc, uiRect{x - dpi(1), cy - dpi(1), x + dpi(1), cy + dpi(1)}, accent, dpi(1))
+			drawCircle(dc, x-dpi(1), cy-dpi(1), dpi(3), accent, 0, 0)
 		}
 		return true
 	}
@@ -89,8 +107,16 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 	}
 	if id == toastID {
 		fill(dc, r, bg)
-		rounded(dc, r, fieldBg, dpi(12))
-		label(dc, "✓  已复制房间令牌", &r, panelFont, ink, 0x25)
+		roundedBorder(dc, r, fieldBg, cardBorder, dpi(12), dpi(1))
+		text := "已复制房间令牌"
+		tw := captionWidthWithFont(dc, text, panelFont)
+		iconW := dpi(14)
+		totalW := iconW + dpi(6) + tw
+		startX := r.L + (r.R-r.L-totalW)/2
+		checkRect := uiRect{startX, r.T, startX + iconW, r.B}
+		label(dc, "✓", &checkRect, panelBoldFont, accent, 0x25)
+		textRect := uiRect{startX + iconW + dpi(6), r.T, r.R - dpi(12), r.B}
+		label(dc, text, &textRect, panelFont, ink, 0x24)
 		return true
 	}
 	if id >= noticeFirstID && id < noticeFirstID+3 {
@@ -101,10 +127,18 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 		}
 		n := cards[i]
 		fill(dc, r, bg)
-		rounded(dc, r, fieldBg, dpi(12))
-		canAvatar(dc, map[string]any{"name": n.author, "color": n.color}, dpi(12), dpi(12), dpi(24))
-		title := uiRect{dpi(44), dpi(10), r.R - dpi(36), dpi(32)}
-		label(dc, n.author, &title, panelFont, ink, 0x8024)
+		roundedBorder(dc, r, fieldBg, cardBorder, dpi(12), dpi(1))
+		drawAvatar(dc, map[string]any{"name": n.author, "color": n.color}, dpi(12), dpi(12), dpi(24), 0, 0)
+		clock := formatClock(n.timestamp)
+		clockW := int32(0)
+		if clock != "" {
+			clockW = captionWidth(dc, clock)
+			cr := uiRect{r.R - dpi(36) - clockW, dpi(12), r.R - dpi(36), dpi(36)}
+			label(dc, clock, &cr, smallFont, muted, 0x24)
+		}
+		titleRight := r.R - dpi(40) - clockW
+		title := uiRect{dpi(44), dpi(12), max(dpi(44), titleRight), dpi(36)}
+		label(dc, n.author, &title, panelBoldFont, ink, 0x8024)
 		body := uiRect{dpi(12), dpi(42), r.R - dpi(12), dpi(68)}
 		label(dc, n.body, &body, panelFont, ink, 0x8020)
 		action := uiRect{dpi(12), dpi(70), r.R - dpi(12), r.B - dpi(8)}
@@ -117,14 +151,22 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 			return true
 		}
 		n := p.inbox.history[d.Item]
-		canAvatar(dc, map[string]any{"name": n.author, "color": n.color}, r.L+dpi(4), r.T+dpi(8), dpi(24))
-		title := uiRect{r.L + dpi(36), r.T + dpi(6), r.R - dpi(16), r.T + dpi(28)}
-		label(dc, n.author, &title, panelFont, ink, 0x24)
-		body := uiRect{r.L + dpi(36), r.T + dpi(28), r.R - dpi(12), r.B - dpi(4)}
+		drawAvatar(dc, map[string]any{"name": n.author, "color": n.color}, r.L+dpi(8), r.T+dpi(10), dpi(24), 0, 0)
+		clock := formatClock(n.timestamp)
+		clockW := int32(0)
+		if clock != "" {
+			clockW = captionWidth(dc, clock)
+			cr := uiRect{r.R - dpi(18) - clockW, r.T + dpi(8), r.R - dpi(18), r.T + dpi(26)}
+			label(dc, clock, &cr, smallFont, muted, 0x24)
+		}
+		title := uiRect{r.L + dpi(40), r.T + dpi(8), max(r.L+dpi(40), r.R-dpi(24)-clockW), r.T + dpi(26)}
+		label(dc, n.author, &title, panelBoldFont, ink, 0x8024)
+		body := uiRect{r.L + dpi(40), r.T + dpi(28), r.R - dpi(16), r.B - dpi(6)}
 		label(dc, n.body, &body, smallFont, muted, 0x10|0x8000)
 		if !n.read {
-			rounded(dc, uiRect{r.R - dpi(10), r.T + dpi(14), r.R - dpi(4), r.T + dpi(20)}, accent, dpi(3))
+			drawCircle(dc, r.R-dpi(12), r.T+dpi(14), dpi(6), accent, 0, 0)
 		}
+		fill(dc, uiRect{r.L + dpi(8), r.B - dpi(1), r.R - dpi(8), r.B}, dividerBg)
 		return true
 	}
 	return false
@@ -132,10 +174,32 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 
 type messageBylineFrames struct{ avatar, name, clock uiRect }
 
-func captionWidth(dc uintptr, text string) int32 {
-	measured := uiRect{R: dpi(10000), B: dpi(20)}
-	label(dc, text, &measured, smallFont, muted, 0x420)
+func formatClock(ms float64) string {
+	if ms <= 0 {
+		return ""
+	}
+	t := time.UnixMilli(int64(ms)).Local()
+	now := time.Now()
+	if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
+		return t.Format("15:04")
+	}
+	return fmt.Sprintf("%d月%d日", int(t.Month()), t.Day())
+}
+
+func captionWidthWithFont(dc uintptr, text string, font uintptr) int32 {
+	if text == "" {
+		return 0
+	}
+	if font == 0 {
+		font = smallFont
+	}
+	measured := uiRect{R: dpi(10000), B: dpi(24)}
+	label(dc, text, &measured, font, muted, 0x420)
 	return measured.R
+}
+
+func captionWidth(dc uintptr, text string) int32 {
+	return captionWidthWithFont(dc, text, smallFont)
 }
 
 func layoutMessageByline(dc uintptr, row uiRect, name, clock string, mine bool) messageBylineFrames {
@@ -148,7 +212,11 @@ func layoutMessageByline(dc uintptr, row uiRect, name, clock string, mine bool) 
 		clockWidth = captionWidth(dc, clock)
 		clockGap = dpi(8)
 	}
-	nameWidth := min(captionWidth(dc, name), max(0, right-left-dpi(26)-clockGap-clockWidth))
+	nameFont := smallBoldFont
+	if nameFont == 0 {
+		nameFont = smallFont
+	}
+	nameWidth := min(captionWidthWithFont(dc, name, nameFont), max(0, right-left-dpi(26)-clockGap-clockWidth))
 	width := dpi(26) + nameWidth + clockGap + clockWidth
 	start := left
 	if mine {
@@ -160,6 +228,34 @@ func layoutMessageByline(dc uintptr, row uiRect, name, clock string, mine bool) 
 	return messageBylineFrames{avatar, nameBox, clockBox}
 }
 
+func drawReactionChips(dc uintptr, e map[string]any, x, y, maxRight int32, mineAlign bool) int32 {
+	reactions := objs(e["reactions"])
+	if len(reactions) == 0 {
+		return y
+	}
+	curX := x
+	rowY := y
+	chipH := dpi(22)
+	for _, r := range reactions {
+		txt := fmt.Sprintf("%s %d", str(r, "emoji"), num(r, "count"))
+		tw := captionWidth(dc, txt)
+		cw := tw + dpi(16)
+		if curX > x && curX+cw > maxRight {
+			curX = x
+			rowY += chipH + dpi(4)
+		}
+		bgColor := chipBg
+		if yes(r, "mine") {
+			bgColor = chipMineBg
+		}
+		box := uiRect{curX, rowY, min(maxRight, curX+cw), rowY + chipH}
+		rounded(dc, box, bgColor, dpi(4))
+		label(dc, txt, &box, smallFont, ink, 0x25)
+		curX = box.R + dpi(4)
+	}
+	return rowY + chipH
+}
+
 func (p *panel) drawDiscussion(d *uiDraw) {
 	r, dc := d.Box, d.DC
 	fill(dc, r, bg)
@@ -167,18 +263,94 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 		return
 	}
 	e := p.display[d.Item]
+	clock := ""
+	if timestamp, ok := e["time"].(float64); ok {
+		clock = formatClock(timestamp)
+	}
+	// Activity tab: matches Mac message(e, interactions: false)
 	if p.tab == "activity" {
-		name := uiRect{r.L + dpi(8), r.T + dpi(8), r.R - dpi(8), r.T + dpi(28)}
-		label(dc, str(e, "name"), &name, panelFont, ink, 0x24)
-		text := uiRect{r.L + dpi(8), r.T + dpi(30), r.R - dpi(8), r.B - dpi(8)}
-		label(dc, str(e, "body"), &text, panelFont, muted, 0x10)
+		drawAvatar(dc, e, r.L+dpi(16), r.T+dpi(8), dpi(24), 0, 0)
+		contentL := r.L + dpi(48)
+		nameW := captionWidthWithFont(dc, str(e, "name"), smallBoldFont)
+		nameBox := uiRect{contentL, r.T + dpi(8), min(r.R-dpi(16), contentL+nameW), r.T + dpi(26)}
+		label(dc, str(e, "name"), &nameBox, smallBoldFont, ink, 0x8024)
+		if clock != "" {
+			clockBox := uiRect{nameBox.R + dpi(8), r.T + dpi(8), r.R - dpi(16), r.T + dpi(26)}
+			label(dc, clock, &clockBox, smallFont, muted, 0x24)
+		}
+		body := uiRect{contentL, r.T + dpi(28), r.R - dpi(16), r.B - dpi(8)}
+		label(dc, str(e, "body"), &body, panelFont, ink, 0x10)
 		return
 	}
-	own := str(e, "authorId") == p.me && p.tab == "chat"
+	// Comment root list: matches Mac rootRow(e)
+	if p.tab == "comments" && p.thread == 0 {
+		drawAvatar(dc, e, r.L+dpi(16), r.T+dpi(12), dpi(27), 0, 0)
+		contentL := r.L + dpi(55)
+		contentR := r.R - dpi(28)
+		y := r.T + dpi(12)
+		layer := str(e, "layer")
+		if layer == "" {
+			layer = "画布"
+		}
+		meta := uiRect{contentL, y, contentR, y + dpi(15)}
+		label(dc, fmt.Sprintf("#%d  %s", num(e, "id"), layer), &meta, microFont, muted, 0x8024)
+		y += dpi(18)
+		nameW := captionWidthWithFont(dc, str(e, "name"), smallBoldFont)
+		nameBox := uiRect{contentL, y, min(contentR, contentL+nameW), y + dpi(18)}
+		label(dc, str(e, "name"), &nameBox, smallBoldFont, ink, 0x8024)
+		if clock != "" {
+			clockBox := uiRect{nameBox.R + dpi(8), y, contentR, y + dpi(18)}
+			label(dc, clock, &clockBox, smallFont, muted, 0x24)
+		}
+		if p.unread(num(e, "id")) {
+			drawCircle(dc, r.R-dpi(22), r.T+dpi(16), dpi(6), accent, 0, 0)
+		}
+		y += dpi(22)
+		_, bh := p.rowSize(dc, r.R-r.L, e)
+		body := uiRect{contentL, y, r.R - dpi(16), min(r.B-dpi(8), y+bh)}
+		label(dc, str(e, "body"), &body, panelFont, ink, 0x10|0x8000)
+		y = body.B + dpi(4)
+		if summary := p.entrySummary(e); summary != "" {
+			footer := uiRect{contentL, y, r.R - dpi(16), r.B - dpi(8)}
+			label(dc, summary, &footer, smallFont, muted, 0x24)
+		}
+		fill(dc, uiRect{r.L + dpi(52), r.B - dpi(1), r.R, r.B}, dividerBg)
+		return
+	}
+	// Comment thread detail: matches Mac conversation(root) + message(e, interactions: true)
+	if p.tab == "comments" && p.thread > 0 {
+		drawAvatar(dc, e, r.L+dpi(16), r.T+dpi(10), dpi(24), 0, 0)
+		contentL := r.L + dpi(48)
+		contentR := r.R - dpi(44)
+		y := r.T + dpi(10)
+		nameW := captionWidthWithFont(dc, str(e, "name"), smallBoldFont)
+		nameBox := uiRect{contentL, y, min(contentR, contentL+nameW), y + dpi(18)}
+		label(dc, str(e, "name"), &nameBox, smallBoldFont, ink, 0x8024)
+		if clock != "" {
+			clockBox := uiRect{nameBox.R + dpi(8), y, contentR, y + dpi(18)}
+			label(dc, clock, &clockBox, smallFont, muted, 0x24)
+		}
+		drawSmileIcon(dc, r.R-dpi(26), y+dpi(9), accent)
+		y += dpi(22)
+		_, bh := p.rowSize(dc, r.R-r.L, e)
+		body := uiRect{contentL, y, r.R - dpi(16), min(r.B-dpi(8), y+bh)}
+		label(dc, str(e, "body"), &body, panelFont, ink, 0x10)
+		y = body.B + dpi(6)
+		if len(objs(e["reactions"])) > 0 {
+			drawReactionChips(dc, e, contentL, y, r.R-dpi(16), false)
+		}
+		if num(e, "id") == p.thread {
+			fill(dc, uiRect{r.L, r.B - dpi(1), r.R, r.B}, dividerBg)
+		}
+		return
+	}
+	// Chat room & chat thread: matches Mac GradientChatThread
+	own := str(e, "authorId") == p.me
 	bw, bh := p.rowSize(dc, r.R-r.L, e)
-	x := r.L + dpi(8)
+	sideInset := dpi(16)
+	x := r.L + sideInset
 	if own {
-		x = r.R - bw - dpi(8)
+		x = r.R - bw - sideInset
 	}
 	alpha := 1.0
 	if at, ok := p.arrivals[num(e, "id")]; ok {
@@ -188,57 +360,68 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 		alpha = 1
 	}
 	offset := int32(math.Round(-8 * (1 - alpha)))
-	y := r.T + dpi(4) + offset
-	clock := ""
-	if timestamp, ok := e["time"].(float64); ok {
-		clock = time.UnixMilli(int64(timestamp)).Local().Format("15:04")
-	}
-	byline := layoutMessageByline(dc, uiRect{r.L, y, r.R, y + dpi(20)}, str(e, "name"), clock, own)
-	canAvatar(dc, e, byline.avatar.L, byline.avatar.T, dpi(20))
+	y := r.T + dpi(6) + offset
+	bylineRow := uiRect{r.L + dpi(8), y, r.R - dpi(8), y + dpi(20)}
+	byline := layoutMessageByline(dc, bylineRow, str(e, "name"), clock, own)
+	drawAvatar(dc, e, byline.avatar.L, byline.avatar.T, dpi(20), 0, 0)
 	nameRect, clockRect := byline.name, byline.clock
-	label(dc, str(e, "name"), &nameRect, smallFont, blend(bg, muted, alpha), 0x8024)
+	label(dc, str(e, "name"), &nameRect, smallBoldFont, blend(bg, ink, alpha), 0x8024)
 	if clock != "" {
 		label(dc, clock, &clockRect, smallFont, blend(bg, muted, alpha), 0x24)
 	}
-	if !own {
-		smile := uiRect{r.R - dpi(28), y, r.R - dpi(4), y + dpi(24)}
-		label(dc, "☺", &smile, panelFont, accent, 0x25)
+	if p.thread > 0 {
+		drawSmileIcon(dc, r.R-dpi(26), y+dpi(10), accent)
 	}
-	bubble := uiRect{x, y + dpi(28), x + bw, y + dpi(28) + bh}
+	bubble := uiRect{x, y + dpi(24), x + bw, y + dpi(24) + bh}
 	body := bubble
-	if p.tab == "chat" {
-		paintChat(dc, bubble, own, alpha, client(d.Window).B)
-		body.L += dpi(12)
-		body.R -= dpi(12)
-		body.T += dpi(8)
-	} else {
-		body.L += dpi(28)
-		body.R = r.R - dpi(12)
-		body.T += dpi(4)
+	paintChat(dc, bubble, own, alpha, client(d.Window).B)
+	body.L += dpi(12)
+	body.R -= dpi(12)
+	body.T += dpi(8)
+	textColor := rgb(244, 244, 245)
+	if own {
+		textColor = rgb(255, 255, 255)
 	}
-	label(dc, str(e, "body"), &body, panelFont, blend(bg, ink, alpha), 0x10)
+	label(dc, str(e, "body"), &body, panelFont, blend(bg, textColor, alpha), 0x10)
 	if p.thread == 0 && p.unread(num(e, "id")) {
-		dotX := bubble.R - dpi(3)
-		if p.tab != "chat" {
-			dotX = r.R - dpi(12)
-		}
-		rounded(dc, uiRect{dotX, bubble.T - dpi(3), dotX + dpi(6), bubble.T + dpi(3)}, accent, dpi(3))
+		drawCircle(dc, bubble.R-dpi(4), bubble.T-dpi(2), dpi(6), accent, 0, 0)
 	}
-	if summary := p.entrySummary(e); summary != "" {
-		footer := uiRect{x + dpi(4), bubble.B + dpi(4), r.R - dpi(8), r.B}
+	if p.thread > 0 && len(objs(e["reactions"])) > 0 {
+		drawReactionChips(dc, e, x, bubble.B+dpi(6), r.R-sideInset, own)
+	} else if summary := p.entrySummary(e); summary != "" {
+		footer := uiRect{x + dpi(4), bubble.B + dpi(4), r.R - sideInset, r.B}
 		flags := uint32(0x24)
 		if own {
-			footer.L = r.L
+			footer.L = r.L + sideInset
 			flags = 0x26
-		} else {
-			flags = 0x24
 		}
 		label(dc, summary, &footer, smallFont, muted, flags)
 	}
-	if p.tab == "comments" {
-		fill(dc, uiRect{r.L + dpi(32), r.B - dpi(1), r.R, r.B}, fieldBg)
-	}
 }
+func editPlaceholderProc(h uintptr, msg uint32, w, l uintptr) uintptr {
+	orig := ui.editOriginals[h]
+	result, _, _ := ui32.NewProc("CallWindowProcW").Call(orig, h, uintptr(msg), w, l)
+	if (msg == 0xf || msg == 0x318) && send(h, 0xe, 0, 0) == 0 {
+		if hint := ui.editHints[h]; hint != "" {
+			var dc uintptr
+			if msg == 0x318 {
+				dc = w
+			} else {
+				dc, _, _ = ui32.NewProc("GetDC").Call(h)
+				defer ui32.NewProc("ReleaseDC").Call(h, dc)
+			}
+			r := client(h)
+			r.L += dpi(8)
+			r.R -= dpi(8)
+			label(dc, hint, &r, panelFont, rgb(120, 125, 126), 0x24|0x8000)
+		}
+	}
+	if msg == 0x7 || msg == 0x8 {
+		invalidate(h)
+	}
+	return result
+}
+
 func discussionListProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	result, _, _ := ui32.NewProc("CallWindowProcW").Call(ui.listOriginal, h, uintptr(msg), w, l)
 	if msg == 0x202 || msg == 0x205 {

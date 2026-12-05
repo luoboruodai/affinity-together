@@ -891,11 +891,11 @@ func canShape(dc uintptr, r canRect, color uintptr, radius int32, oval bool) {
 	canDelete.Call(brush)
 	canDelete.Call(pen)
 }
-func canText(dc uintptr, text string, r canRect, size int32, color uintptr, flags uint32) int32 {
+func canTextWeight(dc uintptr, text string, r canRect, size, weight int32, color uintptr, flags uint32) int32 {
 	if text == "" {
 		return 0
 	}
-	font, _, _ := canFont.Call(canI(-size), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(canW(canFontFamily))))
+	font, _, _ := canFont.Call(canI(-size), 0, 0, 0, canI(weight), 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(canW(canFontFamily))))
 	old, _, _ := canSelect.Call(dc, font)
 	canSetText.Call(dc, color)
 	canSetBK.Call(dc, 1)
@@ -906,18 +906,33 @@ func canText(dc uintptr, text string, r canRect, size int32, color uintptr, flag
 	canDelete.Call(font)
 	return int32(result)
 }
+func canText(dc uintptr, text string, r canRect, size int32, color uintptr, flags uint32) int32 {
+	return canTextWeight(dc, text, r, size, 400, color, flags)
+}
+func canMeasureWidth(dc uintptr, text string, size, weight int32) int32 {
+	if text == "" {
+		return 0
+	}
+	font, _, _ := canFont.Call(canI(-size), 0, 0, 0, canI(weight), 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(canW(canFontFamily))))
+	old, _, _ := canSelect.Call(dc, font)
+	r := canRect{0, 0, 10000, size + 12}
+	chars := utf16.Encode([]rune(text))
+	chars = append(chars, 0)
+	canDrawText.Call(dc, uintptr(unsafe.Pointer(&chars[0])), uintptr(len(chars)-1), uintptr(unsafe.Pointer(&r)), uintptr(0x420|0x800))
+	canSelect.Call(dc, old)
+	canDelete.Call(font)
+	return r.R
+}
 func canMeasure(dc uintptr, text string, width, size int32) int32 {
 	r := canRect{0, 0, width, 10000}
 	return canText(dc, text, r, size, 0, 0x400|0x10|0x2000)
 }
 func canTag(dc uintptr, text string, x, y int32, color uintptr, room canRect) canRect {
-	width := min(room.width(), int32(len([]rune(text)))*14+16)
-	if width < 36 {
-		width = 36
-	}
-	r := canInside(canRect{x, y, x + width, y + 24}, room)
+	measured := canMeasureWidth(dc, text, 11, 600)
+	width := min(min(room.width(), int32(176)), max(int32(28), measured+16))
+	r := canInside(canRect{x, y, x + width, y + 20}, room)
 	canShape(dc, r, color, 4, false)
-	canText(dc, text, canRect{r.L + 8, r.T + 3, r.R - 8, r.B - 3}, 13, canRGB(255, 255, 255), 0x20|0x8000)
+	canTextWeight(dc, text, canRect{r.L + 8, r.T, r.R - 8, r.B}, 11, 600, canRGB(255, 255, 255), 0x24|0x8000)
 	return r
 }
 func canAvatar(dc uintptr, p map[string]any, x, y, side int32) {
@@ -929,27 +944,27 @@ func canAvatar(dc uintptr, p map[string]any, x, y, side int32) {
 	if len(name) > 0 {
 		initial = strings.ToUpper(string(name[0]))
 	}
-	canText(dc, initial, r, side/2, canRGB(255, 255, 255), 0x20|0x4|0x1)
+	canTextWeight(dc, initial, r, side/2, 600, canRGB(255, 255, 255), 0x20|0x4|0x1)
 }
 func canSurface(dc uintptr, r canRect, color uintptr, radius int32) {
 	canShape(dc, r, color, radius, false)
 	canFill(dc, canRect{r.L, r.B - radius, r.L + radius, r.B}, color)
 }
-func canRelative(ms float64) string {
+func canSurfaceFramed(dc uintptr, r canRect, fillColor, borderColor uintptr, radius int32) {
+	canSurface(dc, r, borderColor, radius)
+	inner := r.inset(1)
+	canSurface(dc, inner, fillColor, max(int32(2), radius-1))
+}
+func canMessageTime(ms float64) string {
 	if ms <= 0 {
 		return ""
 	}
-	d := time.Since(time.UnixMilli(int64(ms)))
-	if d < time.Minute {
-		return "刚刚"
+	t := time.UnixMilli(int64(ms)).Local()
+	now := time.Now()
+	if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
+		return t.Format("15:04")
 	}
-	if d < time.Hour {
-		return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
-	}
-	if d < 24*time.Hour {
-		return fmt.Sprintf("%d 小时前", int(d.Hours()))
-	}
-	return fmt.Sprintf("%d 天前", int(d.Hours()/24))
+	return fmt.Sprintf("%d月%d日", int(t.Month()), t.Day())
 }
 func (c *canvas) paint(hwnd, dc uintptr, item canWindow) {
 	var room canRect
@@ -973,32 +988,47 @@ func (c *canvas) paint(hwnd, dc uintptr, item canWindow) {
 	if m == nil {
 		return
 	}
-	active := item.comment == c.selected
+	active := item.comment == c.selected || (item.kind == "pin" && item.comment == c.hovered)
 	surface := canRGB(255, 255, 255)
-	fg := canRGB(30, 30, 32)
-	secondary := canRGB(112, 112, 115)
+	border := canRGB(218, 222, 226)
+	fg := canRGB(31, 31, 31)
+	secondary := canRGB(108, 108, 112)
 	if active {
 		surface = canRGB(10, 153, 255)
+		border = canRGB(10, 153, 255)
 		fg = canRGB(255, 255, 255)
 		secondary = canRGB(226, 242, 255)
 	}
 	if item.kind == "pin" {
 		r := room.inset(4)
-		canSurface(dc, r, surface, 16)
+		if active {
+			canSurface(dc, r, surface, 16)
+		} else {
+			canSurfaceFramed(dc, r, surface, border, 16)
+		}
 		for i, p := range canPeople(m) {
 			canAvatar(dc, p, r.L+4+int32(i)*20, r.T+4, 24)
 		}
 		return
 	}
-	canSurface(dc, room, surface, 20)
+	canSurfaceFramed(dc, room, surface, border, 20)
 	for i, p := range canPeople(m) {
-		canAvatar(dc, p, 16+int32(i)*40, 16, 32)
+		canAvatar(dc, p, 12+int32(i)*28, 12, 24)
 	}
-	by := canString(m, "name") + "  " + canRelative(canNumber(m, "time"))
-	canText(dc, by, canRect{16, 60, room.R - 16, 82}, 14, secondary, 0x20|0x8000)
-	canText(dc, canString(m, "body"), canRect{16, 84, room.R - 16, room.B - 36}, 15, fg, 0x10|0x8000|0x2000)
+	clock := canMessageTime(canNumber(m, "time"))
+	timeWidth := int32(0)
+	if room.width() >= 192 && clock != "" {
+		timeWidth = 72
+		canText(dc, clock, canRect{room.R - 12 - timeWidth, 40, room.R - 12, 60}, 11, secondary, 0x24|0x2)
+	}
+	canTextWeight(dc, canString(m, "name"), canRect{12, 40, room.R - 12 - timeWidth, 60}, 12, 600, fg, 0x24|0x8000)
+	bodyBottom := room.B - 12
+	if int(canNumber(m, "replyCount")) > 0 {
+		bodyBottom = room.B - 32
+	}
+	canText(dc, canString(m, "body"), canRect{12, 64, room.R - 12, bodyBottom}, 13, fg, 0x10|0x8000|0x2000)
 	if n := int(canNumber(m, "replyCount")); n > 0 {
-		canText(dc, fmt.Sprintf("%d 条回复", n), canRect{16, room.B - 30, room.R - 16, room.B - 10}, 13, secondary, 0x20)
+		canText(dc, fmt.Sprintf("%d 条回复", n), canRect{12, room.B - 28, room.R - 12, room.B - 8}, 11, secondary, 0x24)
 	}
 }
 func (c *canvas) paintInk(dc uintptr, room canRect) {
@@ -1033,7 +1063,7 @@ func (c *canvas) paintInk(dc uintptr, room canRect) {
 				canSelect.Call(dc, oldP)
 				canSelect.Call(dc, oldB)
 				canDelete.Call(pen)
-				canTag(dc, name, r.L, r.T-24-int32(n*24), color, room)
+				canTag(dc, name, r.L, r.T-20-int32(n*20), color, room)
 			}
 		}
 	}
@@ -1048,17 +1078,25 @@ func (c *canvas) paintInk(dc uintptr, room canRect) {
 		x := int32(canNumber(cursor, "x") * float64(room.width()))
 		y := int32(canNumber(cursor, "y") * float64(room.height()))
 		color := canColor(canString(p, "color"))
-		arrow := []canPoint{{x, y}, {x + 9, y + 27}, {x + 15, y + 18}, {x + 25, y + 14}}
+		arrow := []canPoint{{x, y}, {x + 23, y + 9}, {x + 13, y + 14}, {x + 9, y + 23}}
+		// Two-pass draw matching Mac: white outer stroke first, then solid member fill on top.
+		wBrush, _, _ := canBrush.Call(canRGB(255, 255, 255))
+		wPen, _, _ := canPen.Call(0, 4, canRGB(255, 255, 255))
+		oldB, _, _ := canSelect.Call(dc, wBrush)
+		oldP, _, _ := canSelect.Call(dc, wPen)
+		canPolygon.Call(dc, uintptr(unsafe.Pointer(&arrow[0])), uintptr(len(arrow)))
 		brush, _, _ := canBrush.Call(color)
-		pen, _, _ := canPen.Call(0, 3, canRGB(255, 255, 255))
-		oldB, _, _ := canSelect.Call(dc, brush)
-		oldP, _, _ := canSelect.Call(dc, pen)
+		pen, _, _ := canPen.Call(0, 1, color)
+		canSelect.Call(dc, brush)
+		canSelect.Call(dc, pen)
 		canPolygon.Call(dc, uintptr(unsafe.Pointer(&arrow[0])), uintptr(len(arrow)))
 		canSelect.Call(dc, oldP)
 		canSelect.Call(dc, oldB)
+		canDelete.Call(wBrush)
+		canDelete.Call(wPen)
 		canDelete.Call(brush)
 		canDelete.Call(pen)
-		canTag(dc, canString(p, "name"), x+16, y+28, color, room)
+		canTag(dc, canString(p, "name"), x+20, y+24, color, room)
 	}
 	for _, m := range c.marks {
 		if canString(m, "kind") == "reaction" {
@@ -1077,8 +1115,8 @@ func (c *canvas) paintActivity(dc uintptr, room canRect, key string) {
 		return
 	}
 	activity := c.activities[canString(c.peers[index], "id")]
-	canShape(dc, room, canRGB(42, 43, 45), 4, false)
-	canText(dc, activity.text, room.inset(8), 13, canRGB(255, 255, 255), 0x10|0x2000|0x8000)
+	canShape(dc, room, canRGB(45, 47, 48), 4, false)
+	canText(dc, activity.text, canRect{room.L + 8, room.T + 4, room.R - 8, room.B - 4}, 11, canRGB(255, 255, 255), 0x10|0x2000|0x8000)
 }
 
 func (c *canvas) layoutActivities() {
@@ -1098,7 +1136,7 @@ func (c *canvas) layoutActivities() {
 			}
 			alpha = 1 - now.Sub(activity.ended).Seconds()/0.18
 		}
-		if alpha <= 0 || cursor == nil || activity.text == "" {
+		if alpha <= 0 || cursor == nil || activity.text == "" || activity.text == "已加入" {
 			continue
 		}
 		if activity.active {
@@ -1115,12 +1153,14 @@ func (c *canvas) layoutActivities() {
 		if !safe.valid() {
 			continue
 		}
-		width := min(int32(340), safe.width())
+		maxWidth := min(int32(280), safe.width())
 		dc, _, _ := canGetDC.Call(h)
-		height := min(safe.height(), max(int32(32), canMeasure(dc, activity.text, width-16, 13)+16))
+		textW := canMeasureWidth(dc, activity.text, 11, 400)
+		width := min(maxWidth, max(int32(36), textW+16))
+		height := min(safe.height(), max(int32(22), canMeasure(dc, activity.text, max(int32(16), width-16), 11)+8))
 		canReleaseDC.Call(h, dc)
-		x := c.rect.L + int32(canNumber(cursor, "x")*float64(c.rect.width())) + 16
-		y := c.rect.T + int32(canNumber(cursor, "y")*float64(c.rect.height())) + 56
+		x := c.rect.L + int32(canNumber(cursor, "x")*float64(c.rect.width())) + 20
+		y := c.rect.T + int32(canNumber(cursor, "y")*float64(c.rect.height())) + 48
 		r := canInside(canRect{x, y, x + width, y + height}, safe)
 		canFrame(h, r)
 		canLayered.Call(h, canKeyColor, uintptr(alpha*255), 3)

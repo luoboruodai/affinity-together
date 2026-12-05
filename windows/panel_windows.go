@@ -96,6 +96,8 @@ type panel struct {
 	initialAlignment                                                 bool
 	noticeStarted                                                    time.Time
 	listOriginal                                                     uintptr
+	editOriginals                                                    map[uintptr]uintptr
+	editHints                                                        map[uintptr]string
 	suppress                                                         bool
 	reduceMotion                                                     bool
 }
@@ -150,14 +152,20 @@ func (p *panel) init() {
 	}{{titleID, "Together"}, {nameLabel, "你的名字"}, {tokenLabel, "邀请令牌"}, {onlineCountID, ""}, {historySurfaceID, ""}, {historyTitleID, "回复提醒"}, {lobbyHelpID, ""}, {emptyID, ""}} {
 		p.add(c.id, "STATIC", c.t, 0x80)
 	}
+	p.editOriginals = map[uintptr]uintptr{}
+	p.editHints = map[uintptr]string{}
+	editSubProc := syscall.NewCallback(editPlaceholderProc)
 	for _, id := range []int{nameID, tokenID, draftID} {
 		p.add(id, "EDIT", "", 0x10080)
-		send(p.controls[id], 0xc5, map[int]uintptr{nameID: 32, tokenID: 2048, draftID: 1200}[id], 0)
-		send(p.controls[id], 0xd3, 3, uintptr(dpi(8))|uintptr(dpi(8))<<16)
+		h := p.controls[id]
+		send(h, 0xc5, map[int]uintptr{nameID: 32, tokenID: 2048, draftID: 1200}[id], 0)
+		send(h, 0xd3, 3, uintptr(dpi(8))|uintptr(dpi(8))<<16)
+		orig, _, _ := ui32.NewProc("SetWindowLongPtrW").Call(h, signed(-4), editSubProc)
+		p.editOriginals[h] = orig
 	}
 	setText(p.controls[nameID], os.Getenv("USERNAME"))
-	send(p.controls[nameID], 0x1501, 1, addr(ptr("昵称")))
-	send(p.controls[tokenID], 0x1501, 1, addr(ptr("粘贴 10 位房间令牌")))
+	p.setEditHint(nameID, "昵称")
+	p.setEditHint(tokenID, "粘贴 10 位房间令牌")
 	setText(p.controls[tokenLabel], "邀请令牌")
 	p.add(listID, "LISTBOX", "", 0x200000|0x10000|0x1|0x20|0x40|0x100)
 	p.add(historyListID, "LISTBOX", "", 0x200000|0x10000|0x1|0x20|0x40|0x100)
@@ -198,6 +206,18 @@ func (p *panel) key() string {
 	}
 	return p.tab
 }
+func (p *panel) setEditHint(id int, hint string) {
+	h := p.controls[id]
+	if h == 0 {
+		return
+	}
+	if p.editHints == nil {
+		p.editHints = map[uintptr]string{}
+	}
+	p.editHints[h] = hint
+	send(h, 0x1501, 1, addr(ptr(hint)))
+	invalidate(h)
+}
 func (p *panel) switchDraft() {
 	p.suppress = true
 	setText(p.controls[draftID], p.drafts[p.key()])
@@ -207,7 +227,7 @@ func (p *panel) switchDraft() {
 	} else if p.tab == "comments" {
 		placeholder = "写评论…"
 	}
-	send(p.controls[draftID], 0x1501, 1, addr(ptr(placeholder)))
+	p.setEditHint(draftID, placeholder)
 	p.suppress = false
 }
 func (p *panel) tell(t string) {
@@ -396,12 +416,12 @@ func (p *panel) memberMenu() {
 
 func (p *panel) layoutPresence() {
 	width := dpi(int32(min(len(p.peers), 4)) * 21)
-	gap, top := dpi(16), dpi(48)
-	move(p.controls[membersID], gap, top, width, dpi(40))
+	gap, top := dpi(16), dpi(44)
+	move(p.controls[membersID], gap, top, width, dpi(36))
 	show(p.controls[membersID], width > 0)
-	move(p.controls[inviteID], gap+width, top, dpi(36), dpi(40))
+	move(p.controls[inviteID], gap+width, top, dpi(34), dpi(36))
 	show(p.controls[inviteID], true)
-	move(p.controls[onlineCountID], gap+width+dpi(36), top+dpi(9), dpi(54), dpi(25))
+	move(p.controls[onlineCountID], gap+width+dpi(36), top+dpi(10), dpi(60), dpi(20))
 	show(p.controls[onlineCountID], true)
 	p.presenceWidth = width
 }
@@ -449,6 +469,7 @@ func (p *panel) update(m map[string]any) {
 		p.me = str(m, "id")
 		p.issue = ""
 		p.stage = ""
+		p.switchDraft()
 		p.cvs.update(m)
 		p.render(true)
 	case "state":
@@ -632,12 +653,12 @@ func (p *panel) waitText() string {
 	}
 	if p.tab == "comments" && p.thread == 0 {
 		if p.point != nil {
-			return "已标记画布位置"
+			return "画布位置"
 		}
 		if len(p.selected) > 0 {
-			return "当前选层　" + fmt.Sprint(p.selected[0])
+			return fmt.Sprint(p.selected[0])
 		}
-		return "选择图层，或在画布选点"
+		return "选择图层或标记画布"
 	}
 	return ""
 }
@@ -692,6 +713,9 @@ func (p *panel) refresh() {
 		enabled(p.controls[sendID], active && p.pending == nil && strings.TrimSpace(getText(p.controls[draftID])) != "" && (p.tab != "comments" || p.thread > 0 || len(p.selected) > 0 || p.point != nil))
 		enabled(p.controls[reactionID], active && len(p.reactions) == 0)
 		enabled(p.controls[leaveID], !p.leaving)
+		if p.tab != "comments" || p.thread > 0 {
+			show(p.controls[statusID], p.waitText() != "")
+		}
 		p.noteRead()
 		p.layoutFeedback()
 		if len(p.display) == 0 {
@@ -737,39 +761,39 @@ func (p *panel) render(force bool) {
 		p.text(titleID, "Together")
 		send(p.controls[titleID], 0x30, headingFont, 1)
 		send(p.controls[onlineCountID], 0x30, smallFont, 1)
-		loc(joinID, gap, dpi(78), dpi(84), dpi(32))
-		loc(createID, gap+dpi(92), dpi(78), dpi(84), dpi(32))
-		loc(nameLabel, gap, dpi(128), full, dpi(24))
-		loc(nameID, gap, dpi(153), full, dpi(33))
-		y := dpi(206)
+		loc(joinID, gap, dpi(74), dpi(64), dpi(32))
+		loc(createID, gap+dpi(84), dpi(74), dpi(64), dpi(32))
+		loc(nameLabel, gap, dpi(124), full, dpi(20))
+		loc(nameID, gap+dpi(4), dpi(154), full-dpi(8), dpi(22))
+		y := dpi(202)
 		if p.joining {
-			loc(tokenLabel, gap, y, full, dpi(24))
-			loc(tokenID, gap, y+dpi(25), full, dpi(33))
-			y += dpi(80)
+			loc(tokenLabel, gap, y, full, dpi(20))
+			loc(tokenID, gap+dpi(4), y+dpi(30), full-dpi(8), dpi(22))
+			y += dpi(78)
 		}
 		help := "创建房间会分享当前文档的副本。把 10 位令牌发给协作者即可。"
 		if p.joining {
 			help = "打开 Affinity，粘贴令牌后将自动下载并打开房主的文档副本。"
 		}
 		p.text(lobbyHelpID, help)
-		loc(lobbyHelpID, gap, y, full, dpi(48))
-		y += dpi(64)
+		loc(lobbyHelpID, gap, y, full, dpi(42))
+		y += dpi(56)
 		if p.joining {
 			p.text(submitID, "加入房间")
 		} else {
 			p.text(submitID, "创建房间")
 		}
-		loc(submitID, gap, y, full, dpi(36))
-		loc(statusID, gap, y+dpi(44), full-dpi(68), dpi(52))
-		move(p.controls[cancelID], w-gap-dpi(60), y+dpi(40), dpi(60), dpi(30))
+		loc(submitID, gap, y, full, dpi(34))
+		loc(statusID, gap, y+dpi(44), full-dpi(68), dpi(44))
+		move(p.controls[cancelID], w-gap-dpi(56), y+dpi(40), dpi(56), dpi(28))
 	} else {
 		p.syncTitle()
 		send(p.controls[titleID], 0x30, titleFont, 1)
-		loc(titleID, gap, dpi(14), full-dpi(64), dpi(31))
-		loc(historyID, w-gap-dpi(60), dpi(14), dpi(28), dpi(28))
-		loc(roomMenuID, w-gap-dpi(28), dpi(14), dpi(28), dpi(28))
+		loc(titleID, gap, dpi(12), full-dpi(64), dpi(28))
+		loc(historyID, w-gap-dpi(60), dpi(12), dpi(28), dpi(28))
+		loc(roomMenuID, w-gap-dpi(28), dpi(12), dpi(28), dpi(28))
 		p.layoutPresence()
-		loc(alignID, w-gap-dpi(84), dpi(48), dpi(84), dpi(32))
+		loc(alignID, w-gap-dpi(84), dpi(48), dpi(84), dpi(28))
 		if p.thread > 0 {
 			rootLabel := "评论"
 			for _, e := range p.entries {
@@ -779,40 +803,51 @@ func (p *panel) render(force bool) {
 					} else {
 						rootLabel = fmt.Sprintf("评论 #%d", p.thread)
 						if name := str(e, "layer"); name != "" {
-							rootLabel += "　" + name
+							rootLabel += "  " + name
 						}
 					}
 				}
 			}
 			p.text(backID, "‹  "+rootLabel)
-			loc(backID, gap, dpi(94), full, dpi(32))
+			loc(backID, dpi(8), dpi(96), w-dpi(16), dpi(36))
 		} else {
-			for i, id := range []int{commentsID, chatID, activityID} {
-				loc(id, gap+int32(i)*dpi(70), dpi(94), dpi(61), dpi(32))
-			}
+			loc(commentsID, gap, dpi(96), dpi(42), dpi(36))
+			loc(chatID, gap+dpi(56), dpi(96), dpi(42), dpi(36))
+			loc(activityID, gap+dpi(112), dpi(96), dpi(42), dpi(36))
 		}
-		bottom := dpi(90)
-		if p.tab == "activity" {
-			bottom = dpi(45)
+		composerTop := h - dpi(48)
+		if p.tab == "comments" && p.thread == 0 {
+			composerTop = h - dpi(76)
+		} else if p.tab == "activity" {
+			composerTop = h - dpi(36)
 		}
-		loc(listID, gap, dpi(138), full, h-dpi(138)-bottom)
+		listTop := dpi(134)
+		loc(listID, 0, listTop, w, max(dpi(40), composerTop-listTop-dpi(2)))
 		p.text(emptyID, map[string]string{"comments": "暂无评论", "chat": "暂无发言", "activity": "暂无动态"}[p.tab])
-		move(p.controls[emptyID], gap+dpi(8), dpi(154), full-dpi(16), dpi(28))
+		move(p.controls[emptyID], gap, listTop+dpi(20), full, dpi(24))
 		show(p.controls[emptyID], len(p.display) == 0)
-		loc(statusID, gap, h-bottom+dpi(4), full-dpi(80), dpi(32))
-		move(p.controls[retryID], w-gap-dpi(70), h-bottom, dpi(70), dpi(28))
+		if p.tab == "comments" && p.thread == 0 {
+			loc(statusID, gap, composerTop+dpi(8), full-dpi(76), dpi(20))
+			loc(markID, w-gap-dpi(64), composerTop+dpi(6), dpi(64), dpi(24))
+		} else if p.tab == "activity" {
+			loc(statusID, gap, composerTop+dpi(6), full-dpi(76), dpi(24))
+		} else {
+			loc(statusID, gap, composerTop-dpi(20), full-dpi(76), dpi(18))
+			show(p.controls[statusID], p.waitText() != "")
+		}
+		move(p.controls[retryID], w-gap-dpi(56), composerTop+dpi(4), dpi(56), dpi(24))
 		if p.tab != "activity" {
-			y := h - dpi(44)
-			button := dpi(58)
-			extra := dpi(48)
-			id := reactionID
-			if p.tab == "comments" && p.thread == 0 {
-				id = markID
-				extra = dpi(72)
+			y := h - dpi(38)
+			button := dpi(52)
+			if p.tab == "chat" && p.thread == 0 {
+				extra := dpi(28)
+				loc(draftID, gap, y+dpi(3), full-button-extra-dpi(12), dpi(22))
+				loc(reactionID, w-gap-button-extra-dpi(6), y, extra, dpi(28))
+				loc(sendID, w-gap-button, y, button, dpi(28))
+			} else {
+				loc(draftID, gap, y+dpi(3), full-button-dpi(8), dpi(22))
+				loc(sendID, w-gap-button, y, button, dpi(28))
 			}
-			loc(draftID, gap, y, full-button-extra-dpi(12), dpi(32))
-			loc(id, w-gap-button-extra-dpi(4), y, extra, dpi(32))
-			loc(sendID, w-gap-button, y, button, dpi(32))
 		}
 		p.refreshList(force)
 	}
@@ -924,10 +959,28 @@ func (p *panel) refreshList(force bool) {
 	show(p.controls[emptyID], len(view) == 0)
 }
 func (p *panel) rowSize(dc uintptr, width int32, e map[string]any) (int32, int32) {
-	available := max(dpi(72), width-dpi(48))
-	if p.tab == "chat" {
-		available = min(dpi(316), available)
+	if p.tab == "comments" {
+		leftInset := dpi(55)
+		if p.thread > 0 {
+			leftInset = dpi(48)
+		}
+		textWidth := max(dpi(60), width-leftInset-dpi(16))
+		measured := uiRect{R: textWidth}
+		label(dc, str(e, "body"), &measured, panelFont, ink, 0x10|0x400)
+		height := max(dpi(20), measured.B)
+		if p.thread == 0 {
+			height = min(dpi(60), height)
+		}
+		return textWidth, height
 	}
+	if p.tab == "activity" {
+		textWidth := max(dpi(60), width-dpi(64))
+		measured := uiRect{R: textWidth}
+		label(dc, str(e, "body"), &measured, panelFont, ink, 0x10|0x400)
+		return textWidth, max(dpi(20), measured.B)
+	}
+	available := max(dpi(72), width-dpi(48))
+	available = min(dpi(316), available)
 	textWidth := max(dpi(32), available-dpi(24))
 	measured := uiRect{R: textWidth}
 	label(dc, str(e, "body"), &measured, panelFont, ink, 0x10|0x400)
@@ -949,20 +1002,17 @@ func (p *panel) drawItem(d *uiDraw) {
 		if id == membersID {
 			for index, person := range p.peers[:min(len(p.peers), 4)] {
 				x := dpi(21 * int32(index))
-				canAvatar(dc, person, x+dpi(1), top+dpi(1), side-dpi(2))
+				drawAvatar(dc, person, x+dpi(1), top+dpi(1), side-dpi(2), bg, dpi(2))
 			}
 		} else {
-			disc := uiRect{0, top, side, top + side}
-			rounded(dc, disc, fieldBg, side/2)
+			drawCircle(dc, dpi(1), top+dpi(1), side-dpi(2), fieldBg, bg, dpi(2))
+			disc := uiRect{dpi(1), top + dpi(1), side - dpi(1), top + side - dpi(1)}
 			symbol := getText(d.Window)
 			color := ink
 			if symbol == "✓" {
 				color = accent
 			}
-			label(dc, symbol, &disc, panelFont, color, 0x25)
-		}
-		if d.State&0x10 != 0 {
-			ui32.NewProc("DrawFocusRect").Call(dc, addr(&r))
+			label(dc, symbol, &disc, panelBoldFont, color, 0x25)
 		}
 		return
 	}
@@ -970,9 +1020,66 @@ func (p *panel) drawItem(d *uiDraw) {
 		p.drawDiscussion(d)
 		return
 	}
+	if id == alignID {
+		fill(dc, r, bg)
+		value := getText(d.Window)
+		isIssue := p.status != "" || p.issue != "" || p.recovering
+		_, aligned := p.cvs.status()
+		fg := accent
+		if isIssue {
+			fg = rgb(230, 155, 76)
+		} else if aligned || p.leaving {
+			fg = muted
+		}
+		tw := captionWidth(dc, value)
+		textRect := uiRect{max(r.L+dpi(18), r.R-tw), r.T, r.R, r.B}
+		iconCX := textRect.L - dpi(10)
+		iconCY := (r.T + r.B) / 2
+		if isIssue {
+			drawWarnIcon(dc, iconCX, iconCY, fg)
+		} else {
+			drawScopeIcon(dc, iconCX, iconCY, fg)
+		}
+		label(dc, value, &textRect, smallFont, fg, 0x24)
+		return
+	}
+	if id == markID {
+		fill(dc, r, bg)
+		fg := accent
+		if d.State&4 != 0 {
+			fg = muted
+		}
+		label(dc, getText(d.Window), &r, smallFont, fg, 0x26)
+		return
+	}
+	if id == reactionID {
+		fill(dc, r, bg)
+		fg := muted
+		if p.reactionFail != nil {
+			fg = rgb(230, 155, 76)
+		}
+		drawSmileIcon(dc, (r.L+r.R)/2, (r.T+r.B)/2, fg)
+		return
+	}
+	if id == backID {
+		fill(dc, r, bg)
+		chevron := uiRect{r.L + dpi(4), r.T, r.L + dpi(24), r.B}
+		label(dc, "‹", &chevron, titleFont, muted, 0x25)
+		titleText := strings.TrimPrefix(getText(d.Window), "‹  ")
+		parts := strings.SplitN(titleText, "  ", 2)
+		headW := captionWidthWithFont(dc, parts[0], panelBoldFont)
+		headRect := uiRect{r.L + dpi(28), r.T, min(r.R-dpi(8), r.L+dpi(28)+headW), r.B}
+		label(dc, parts[0], &headRect, panelBoldFont, ink, 0x8024)
+		if len(parts) == 2 && parts[1] != "" {
+			layerRect := uiRect{headRect.R + dpi(8), r.T, r.R - dpi(8), r.B}
+			label(dc, parts[1], &layerRect, panelFont, muted, 0x8024)
+		}
+		return
+	}
 	fill(dc, r, bg)
 	active := id == submitID || id == sendID
 	sel := id == joinID && p.joining || id == createID && !p.joining || p.thread == 0 && (id == chatID && p.tab == "chat" || id == commentsID && p.tab == "comments" || id == activityID && p.tab == "activity")
+	isTab := id == joinID || id == createID || id == commentsID || id == chatID || id == activityID
 	clr, fg := bg, muted
 	if active {
 		clr = accent
@@ -981,18 +1088,20 @@ func (p *panel) drawItem(d *uiDraw) {
 			clr = fieldBg
 			fg = muted
 		}
-	} else if id == inviteID || id == retryID || d.State&1 != 0 {
+	} else if id == retryID || (!isTab && d.State&1 != 0) {
 		clr = fieldBg
 		fg = ink
 	}
 	if sel {
 		fg = ink
 	}
-	radius := dpi(8)
-	if id == inviteID || active {
-		radius = (r.B - r.T) / 2
+	if active || id == retryID {
+		radius := dpi(8)
+		if active {
+			radius = (r.B - r.T) / 2
+		}
+		rounded(dc, r, clr, radius)
 	}
-	rounded(dc, r, clr, radius)
 	rr := r
 	value := getText(d.Window)
 	var spin bool
@@ -1007,7 +1116,15 @@ func (p *panel) drawItem(d *uiDraw) {
 			spin = true
 		}
 	}
-	label(dc, value, &rr, panelFont, fg, 0x25)
+	font := panelFont
+	if sel || active {
+		font = panelBoldFont
+	}
+	alignFlags := uint32(0x25)
+	if isTab {
+		alignFlags = 0x24
+	}
+	label(dc, value, &rr, font, fg, alignFlags)
 	if spin {
 		angle := -math.Pi / 2
 		if !p.reduceMotion {
@@ -1016,10 +1133,8 @@ func (p *panel) drawItem(d *uiDraw) {
 		drawWaitArc(dc, r.R-dpi(16), (r.T+r.B)/2, angle, fg)
 	}
 	if sel {
-		fill(dc, uiRect{r.L + dpi(9), r.B - dpi(2), r.R - dpi(9), r.B}, accent)
-	}
-	if d.State&0x10 != 0 {
-		ui32.NewProc("DrawFocusRect").Call(dc, addr(&r))
+		tw := captionWidthWithFont(dc, value, panelBoldFont)
+		fill(dc, uiRect{r.L, r.B - dpi(2), min(r.R, r.L+tw), r.B}, ink)
 	}
 }
 func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
@@ -1039,6 +1154,10 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	case 0x111:
 		id, code := int(w&65535), int(w>>16)
 		if id == draftID || id == tokenID || id == nameID {
+			if (code == 0x100 || code == 0x200) && !ui.joined {
+				invalidate(h)
+				return 0
+			}
 			if code == 0x300 && ui.cvs != nil && !ui.suppress {
 				if id == draftID {
 					ui.drafts[ui.key()] = getText(ui.controls[id])
@@ -1080,6 +1199,54 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			}
 		}
 		return 0
+	case 0xf: // WM_PAINT: draw structural dividers and rounded input fields matching Mac
+		ps := struct {
+			DC              uintptr
+			Erase           int32
+			Box             uiRect
+			Restore, Update int32
+			Reserved        [32]byte
+		}{}
+		dc, _, _ := ui32.NewProc("BeginPaint").Call(h, addr(&ps))
+		c := client(h)
+		fill(dc, c, bg)
+		if !ui.joined {
+			gap := dpi(20)
+			full := c.R - 2*gap
+			// Divider below lobby tabs
+			fill(dc, uiRect{gap, dpi(106), c.R - gap, dpi(107)}, dividerBg)
+			// Rounded field frames around nameID and tokenID
+			focus, _, _ := ui32.NewProc("GetFocus").Call()
+			drawField := func(ctrl uintptr, y int32) {
+				box := uiRect{gap, y, gap + full, y + dpi(30)}
+				border := fieldEdge
+				bw := dpi(1)
+				if focus == ctrl {
+					border = accent
+					bw = dpi(2)
+				}
+				roundedBorder(dc, box, inputBg, border, dpi(8), bw)
+			}
+			drawField(ui.controls[nameID], dpi(150))
+			if ui.joining {
+				drawField(ui.controls[tokenID], dpi(228))
+			}
+		} else {
+			// Divider between room header and tabs/detail bar
+			fill(dc, uiRect{0, dpi(94), c.R, dpi(95)}, dividerBg)
+			// Divider below tabs/detail bar
+			fill(dc, uiRect{0, dpi(132), c.R, dpi(133)}, dividerBg)
+			// Divider above composer
+			if ui.tab != "activity" {
+				composerTop := c.B - dpi(48)
+				if ui.tab == "comments" && ui.thread == 0 {
+					composerTop = c.B - dpi(76)
+				}
+				fill(dc, uiRect{0, composerTop, c.R, composerTop + dpi(1)}, dividerBg)
+			}
+		}
+		ui32.NewProc("EndPaint").Call(h, addr(&ps))
+		return 0
 	case 0x2b:
 		ui.drawItem((*uiDraw)(unsafe.Pointer(l)))
 		return 1
@@ -1092,13 +1259,33 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		if item.ID == listID {
 			item.Height = uint32(dpi(64))
 			if int(item.Item) < len(ui.display) {
+				e := ui.display[item.Item]
 				lh := ui.controls[listID]
 				dc, _, _ := ui32.NewProc("GetDC").Call(lh)
-				_, bh := ui.rowSize(dc, client(lh).R, ui.display[item.Item])
+				_, bh := ui.rowSize(dc, client(lh).R, e)
 				ui32.NewProc("ReleaseDC").Call(lh, dc)
-				item.Height = uint32(bh + dpi(36))
-				if ui.entrySummary(ui.display[item.Item]) != "" {
-					item.Height += uint32(dpi(24))
+				if ui.tab == "comments" && ui.thread == 0 {
+					h := bh + dpi(62)
+					if ui.entrySummary(e) != "" {
+						h += dpi(20)
+					}
+					item.Height = uint32(h)
+				} else if ui.tab == "comments" && ui.thread > 0 {
+					h := bh + dpi(44)
+					if len(objs(e["reactions"])) > 0 {
+						h += dpi(28)
+					}
+					item.Height = uint32(h)
+				} else if ui.tab == "activity" {
+					item.Height = uint32(bh + dpi(36))
+				} else {
+					h := bh + dpi(38)
+					if ui.thread > 0 && len(objs(e["reactions"])) > 0 {
+						h += dpi(28)
+					} else if ui.entrySummary(e) != "" {
+						h += dpi(22)
+					}
+					item.Height = uint32(h)
 				}
 			}
 			return 1
@@ -1106,10 +1293,14 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	case 0x138, 0x133, 0x134:
 		color := bg
 		if l == ui.controls[historySurfaceID] || l == ui.controls[historyTitleID] {
-			color = inputBg
+			color = fieldBg
 		}
 		if msg == 0x133 {
-			color = fieldBg
+			if l == ui.controls[draftID] {
+				color = bg
+			} else {
+				color = inputBg
+			}
 		}
 		gdi.NewProc("SetBkColor").Call(w, uintptr(color))
 		textColor := ink
@@ -1156,7 +1347,10 @@ func main() {
 	wc.Size = uint32(unsafe.Sizeof(wc))
 	ui32.NewProc("RegisterClassExW").Call(addr(&wc))
 	panelFont = makeFont(13, 400)
+	panelBoldFont = makeFont(13, 600)
 	smallFont = makeFont(11, 400)
+	smallBoldFont = makeFont(12, 600)
+	microFont = makeFont(10, 400)
 	headingFont = makeFont(25, 600)
 	titleFont = makeFont(15, 600)
 	ui.h, _, _ = createWnd.Call(0x8, addr(wc.Name), addr(ptr("Affinity Together")), 0x02cf0000, 0x80000000, 0x80000000, signed(dpi(366)), signed(dpi(610)), 0, 0, appInstance, 0)

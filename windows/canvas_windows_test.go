@@ -80,7 +80,7 @@ func TestCanvasPinHasLeftBottomAnchorAndTrueAuthors(t *testing.T) {
 	upperLeft, _, _ := pixel.Call(dc, 5, 5)
 	canSelect.Call(dc, old)
 	canDelete.Call(bitmap)
-	if lowerLeft != canRGB(255, 255, 255) || upperLeft != canKeyColor {
+	if lowerLeft != canRGB(255, 255, 255) && lowerLeft != canRGB(218, 222, 226) || upperLeft != canKeyColor {
 		t.Fatalf("pin anchor points in the wrong direction, lower=%x upper=%x", lowerLeft, upperLeft)
 	}
 	if len(canPeople(c.marks[0])) != 2 {

@@ -183,11 +183,11 @@ func (p *panel) layoutFeedback() {
 		show(p.controls[id], p.historyOpen)
 	}
 	if p.historyOpen {
-		x, y := r.R-gap-width, dpi(112)
-		height := min(dpi(320), max(dpi(96), r.B-y-dpi(96)))
+		x, y := r.R-gap-width, dpi(46)
+		height := min(dpi(300), max(dpi(96), r.B-y-dpi(88)))
 		move(p.controls[historySurfaceID], x, y, width, height)
-		move(p.controls[historyTitleID], x+dpi(12), y+dpi(8), width-dpi(60), dpi(24))
-		move(p.controls[historyCloseID], x+width-dpi(40), y+dpi(4), dpi(32), dpi(32))
+		move(p.controls[historyTitleID], x+dpi(12), y+dpi(10), width-dpi(60), dpi(24))
+		move(p.controls[historyCloseID], x+width-dpi(36), y+dpi(6), dpi(28), dpi(28))
 		move(p.controls[historyListID], x+dpi(8), y+dpi(40), width-dpi(16), height-dpi(48))
 		for _, id := range []int{historySurfaceID, historyTitleID, historyListID, historyCloseID} {
 			ui32.NewProc("SetWindowPos").Call(p.controls[id], 0, 0, 0, 0, 0, 0x13)
@@ -203,8 +203,8 @@ func (p *panel) layoutFeedback() {
 			continue
 		}
 		card := cards[i]
-		x, y := r.R-gap-width, dpi(120)+int32(i)*dpi(104)
-		if y+dpi(96) > r.B-dpi(96) {
+		x, y := r.R-gap-width, dpi(148)+int32(i)*dpi(104)
+		if y+dpi(96) > r.B-dpi(88) {
 			show(open, false)
 			show(close, false)
 			continue
@@ -214,7 +214,7 @@ func (p *panel) layoutFeedback() {
 			offset = int32(math.Round(-12 * math.Max(0, 1-time.Since(card.arrival).Seconds()/.28)))
 		}
 		move(open, x, y+offset, width, dpi(96))
-		move(close, x+width-dpi(36), y+dpi(4)+offset, dpi(28), dpi(28))
+		move(close, x+width-dpi(34), y+dpi(8)+offset, dpi(26), dpi(26))
 		p.text(noticeFirstID+i, card.author+"　"+card.body+"　打开讨论")
 		ui32.NewProc("SetWindowPos").Call(open, 0, 0, 0, 0, 0, 0x13)
 		ui32.NewProc("SetWindowPos").Call(close, 0, 0, 0, 0, 0, 0x13)
@@ -223,12 +223,18 @@ func (p *panel) layoutFeedback() {
 	visible := p.notice == "已复制房间令牌" && time.Now().Before(p.noticeUntil)
 	show(p.controls[toastID], visible)
 	if visible {
-		toastWidth := min(dpi(228), r.R-2*gap)
+		toastWidth := min(dpi(196), r.R-2*gap)
+		composerTop := r.B - dpi(48)
+		if p.tab == "comments" && p.thread == 0 {
+			composerTop = r.B - dpi(76)
+		} else if p.tab == "activity" {
+			composerTop = r.B - dpi(36)
+		}
 		offset := int32(0)
 		if !p.reduceMotion {
 			offset = int32(math.Round(8 * math.Max(0, 1-time.Since(p.noticeStarted).Seconds()/.22)))
 		}
-		move(p.controls[toastID], (r.R-toastWidth)/2, r.B-dpi(146)+offset, toastWidth, dpi(40))
+		move(p.controls[toastID], (r.R-toastWidth)/2, composerTop-dpi(56)+offset, toastWidth, dpi(40))
 		ui32.NewProc("SetWindowPos").Call(p.controls[toastID], 0, 0, 0, 0, 0, 0x13)
 	}
 }
