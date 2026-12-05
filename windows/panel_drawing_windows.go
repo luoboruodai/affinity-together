@@ -398,6 +398,30 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 		label(dc, summary, &footer, smallFont, muted, flags)
 	}
 }
+func editPlaceholderProc(h uintptr, msg uint32, w, l uintptr) uintptr {
+	orig := ui.editOriginals[h]
+	result, _, _ := ui32.NewProc("CallWindowProcW").Call(orig, h, uintptr(msg), w, l)
+	if (msg == 0xf || msg == 0x318) && send(h, 0xe, 0, 0) == 0 {
+		if hint := ui.editHints[h]; hint != "" {
+			var dc uintptr
+			if msg == 0x318 {
+				dc = w
+			} else {
+				dc, _, _ = ui32.NewProc("GetDC").Call(h)
+				defer ui32.NewProc("ReleaseDC").Call(h, dc)
+			}
+			r := client(h)
+			r.L += dpi(8)
+			r.R -= dpi(8)
+			label(dc, hint, &r, panelFont, rgb(120, 125, 126), 0x24|0x8000)
+		}
+	}
+	if msg == 0x7 || msg == 0x8 {
+		invalidate(h)
+	}
+	return result
+}
+
 func discussionListProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	result, _, _ := ui32.NewProc("CallWindowProcW").Call(ui.listOriginal, h, uintptr(msg), w, l)
 	if msg == 0x202 || msg == 0x205 {

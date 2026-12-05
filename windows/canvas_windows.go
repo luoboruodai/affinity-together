@@ -1001,7 +1001,11 @@ func (c *canvas) paint(hwnd, dc uintptr, item canWindow) {
 	}
 	if item.kind == "pin" {
 		r := room.inset(4)
-		canSurface(dc, r, surface, 16)
+		if active {
+			canSurface(dc, r, surface, 16)
+		} else {
+			canSurfaceFramed(dc, r, surface, border, 16)
+		}
 		for i, p := range canPeople(m) {
 			canAvatar(dc, p, r.L+4+int32(i)*20, r.T+4, 24)
 		}
@@ -1075,13 +1079,21 @@ func (c *canvas) paintInk(dc uintptr, room canRect) {
 		y := int32(canNumber(cursor, "y") * float64(room.height()))
 		color := canColor(canString(p, "color"))
 		arrow := []canPoint{{x, y}, {x + 23, y + 9}, {x + 13, y + 14}, {x + 9, y + 23}}
+		// Two-pass draw matching Mac: white outer stroke first, then solid member fill on top.
+		wBrush, _, _ := canBrush.Call(canRGB(255, 255, 255))
+		wPen, _, _ := canPen.Call(0, 4, canRGB(255, 255, 255))
+		oldB, _, _ := canSelect.Call(dc, wBrush)
+		oldP, _, _ := canSelect.Call(dc, wPen)
+		canPolygon.Call(dc, uintptr(unsafe.Pointer(&arrow[0])), uintptr(len(arrow)))
 		brush, _, _ := canBrush.Call(color)
-		pen, _, _ := canPen.Call(0, 4, canRGB(255, 255, 255))
-		oldB, _, _ := canSelect.Call(dc, brush)
-		oldP, _, _ := canSelect.Call(dc, pen)
+		pen, _, _ := canPen.Call(0, 1, color)
+		canSelect.Call(dc, brush)
+		canSelect.Call(dc, pen)
 		canPolygon.Call(dc, uintptr(unsafe.Pointer(&arrow[0])), uintptr(len(arrow)))
 		canSelect.Call(dc, oldP)
 		canSelect.Call(dc, oldB)
+		canDelete.Call(wBrush)
+		canDelete.Call(wPen)
 		canDelete.Call(brush)
 		canDelete.Call(pen)
 		canTag(dc, canString(p, "name"), x+20, y+24, color, room)

@@ -96,6 +96,8 @@ type panel struct {
 	initialAlignment                                                 bool
 	noticeStarted                                                    time.Time
 	listOriginal                                                     uintptr
+	editOriginals                                                    map[uintptr]uintptr
+	editHints                                                        map[uintptr]string
 	suppress                                                         bool
 	reduceMotion                                                     bool
 }
@@ -150,14 +152,20 @@ func (p *panel) init() {
 	}{{titleID, "Together"}, {nameLabel, "你的名字"}, {tokenLabel, "邀请令牌"}, {onlineCountID, ""}, {historySurfaceID, ""}, {historyTitleID, "回复提醒"}, {lobbyHelpID, ""}, {emptyID, ""}} {
 		p.add(c.id, "STATIC", c.t, 0x80)
 	}
+	p.editOriginals = map[uintptr]uintptr{}
+	p.editHints = map[uintptr]string{}
+	editSubProc := syscall.NewCallback(editPlaceholderProc)
 	for _, id := range []int{nameID, tokenID, draftID} {
 		p.add(id, "EDIT", "", 0x10080)
-		send(p.controls[id], 0xc5, map[int]uintptr{nameID: 32, tokenID: 2048, draftID: 1200}[id], 0)
-		send(p.controls[id], 0xd3, 3, uintptr(dpi(8))|uintptr(dpi(8))<<16)
+		h := p.controls[id]
+		send(h, 0xc5, map[int]uintptr{nameID: 32, tokenID: 2048, draftID: 1200}[id], 0)
+		send(h, 0xd3, 3, uintptr(dpi(8))|uintptr(dpi(8))<<16)
+		orig, _, _ := ui32.NewProc("SetWindowLongPtrW").Call(h, signed(-4), editSubProc)
+		p.editOriginals[h] = orig
 	}
 	setText(p.controls[nameID], os.Getenv("USERNAME"))
-	send(p.controls[nameID], 0x1501, 1, addr(ptr("昵称")))
-	send(p.controls[tokenID], 0x1501, 1, addr(ptr("粘贴 10 位房间令牌")))
+	p.setEditHint(nameID, "昵称")
+	p.setEditHint(tokenID, "粘贴 10 位房间令牌")
 	setText(p.controls[tokenLabel], "邀请令牌")
 	p.add(listID, "LISTBOX", "", 0x200000|0x10000|0x1|0x20|0x40|0x100)
 	p.add(historyListID, "LISTBOX", "", 0x200000|0x10000|0x1|0x20|0x40|0x100)
@@ -198,6 +206,18 @@ func (p *panel) key() string {
 	}
 	return p.tab
 }
+func (p *panel) setEditHint(id int, hint string) {
+	h := p.controls[id]
+	if h == 0 {
+		return
+	}
+	if p.editHints == nil {
+		p.editHints = map[uintptr]string{}
+	}
+	p.editHints[h] = hint
+	send(h, 0x1501, 1, addr(ptr(hint)))
+	invalidate(h)
+}
 func (p *panel) switchDraft() {
 	p.suppress = true
 	setText(p.controls[draftID], p.drafts[p.key()])
@@ -207,7 +227,7 @@ func (p *panel) switchDraft() {
 	} else if p.tab == "comments" {
 		placeholder = "写评论…"
 	}
-	send(p.controls[draftID], 0x1501, 1, addr(ptr(placeholder)))
+	p.setEditHint(draftID, placeholder)
 	p.suppress = false
 }
 func (p *panel) tell(t string) {
