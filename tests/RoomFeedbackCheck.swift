@@ -18,10 +18,21 @@ import AppKit
       return item
     }
     model.update(["type": "joined", "id": "林青"])
+    precondition(!model.stateLoaded, "Initial room join before first state should show skeleton")
+    model.update(["type": "progress", "operation": "start", "stage": "sharingDocument", "active": true, "loaded": 512, "total": 1024, "eta": 2])
+    model.busy = true
+    model.update(["type": "progress", "operation": "start", "stage": "sharingDocument", "active": true, "loaded": 512, "total": 1024, "eta": 2])
+    precondition(model.stage == "正在上传房间文档" && model.transferLoaded == 512 && model.transferTotal == 1024 && model.transferETA == 2)
+    model.update(["type": "progress", "operation": "start", "stage": "downloadingDocument", "active": true, "loaded": 256, "total": 1024])
+    precondition(model.stage == "正在下载房主文档" && model.transferLoaded == 256)
+    model.update(["type": "progress", "operation": "start", "stage": "openingDocument", "active": true])
+    precondition(model.stage == "正在打开协作文档" && model.transferTotal == 0)
+    model.busy = false
     var entries = [entry(1, "林青", "chat"), entry(2, "林青", "comment"), entry(3, "阿岚", "chat"),
                    entry(4, "阿岚", "reply", 1)]
     func sync() { model.update(["type": "state", "entries": entries, "feed": []]) }
     sync()
+    precondition(model.stateLoaded)
     precondition(model.replyInbox.history.isEmpty)
     entries += [entry(5, "阿岚", "reply", 1), entry(6, "舒宁", "reply", 2),
                 entry(7, "林青", "reply", 2), entry(8, "舒宁", "reply", 3), entry(9, "阿岚", "reply", 2)]
@@ -54,8 +65,10 @@ import AppKit
     model.update(["type": "sent", "requestId": original])
     precondition(model.draftFailures.isEmpty && model.drafts[model.draftKey] == "修改后的草稿")
     model.react("👍", to: 2); let thumb = try next()["requestId"] as! String
+    precondition(model.effectiveReactions(for: model.entries.first(where: { $0.id == 2 })!).contains(where: { $0.emoji == "👍" && $0.count == 1 && $0.mine }), "Optimistic reaction must appear immediately")
     model.react("✅", to: 1); let check = try next()["requestId"] as! String
     model.update(["type": "error", "requestId": check, "message": "未送达"])
+    precondition(!model.effectiveReactions(for: model.entries.first(where: { $0.id == 1 })!).contains(where: { $0.emoji == "✅" }), "Failed optimistic reaction must roll back")
     model.update(["type": "sent", "requestId": thumb])
     precondition(model.failedReactions.map(\.target) == [1])
     model.react("✅", to: 1)

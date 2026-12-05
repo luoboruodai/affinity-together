@@ -191,7 +191,10 @@ final class Ink: NSView {
     ctx.saveGState()
     ctx.setAlpha(alpha)
     if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-      ctx.translateBy(x: 0, y: (down ? -1 : 1) * TogetherMotion.shared.offset(.activity) * (1-alpha))
+      let scale = 0.97 + 0.03 * alpha
+      ctx.translateBy(x: rect.minX, y: rect.minY + (down ? -1 : 1) * TogetherMotion.shared.offset(.activity) * (1 - alpha))
+      ctx.scaleBy(x: scale, y: scale)
+      ctx.translateBy(x: -rect.minX, y: -rect.minY)
     }
     ctx.setFillColor(PanelPalette.raised.cgColor)
     ctx.addPath(PanelGeometry.path(rect, radius: PanelGeometry.badge)); ctx.fillPath()

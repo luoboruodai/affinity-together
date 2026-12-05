@@ -60,7 +60,7 @@ struct RoomPresence: View {
                 .accessibilityValue(person.action)
               }
             }.padding(16)
-            }.preferredColorScheme(.dark)
+            }.modifier(PopoverEntrance(anchor: .topLeading)).preferredColorScheme(.dark)
           }
       }
       Button(action: invite) {
@@ -328,7 +328,7 @@ struct PanelView: View {
       .overlay(alignment: .topTrailing) {
         if !model.replyInbox.cards.isEmpty {
           ReplyStack(model: model, reduce: reduceMotion)
-            .padding(16).padding(.bottom, copied ? 48 : 0)
+            .padding(16).padding(.bottom, copied ? 56 : 0)
             .animation(motion.animation(.notice, reduced: reduceMotion), value: model.replyInbox.cards.map(\.id))
         }
       }
@@ -342,7 +342,7 @@ struct PanelView: View {
               copyFeedbackTask?.cancel()
             } else { expireToast() }
           }.padding(.bottom, 16)
-            .transition(reduceMotion ? .opacity : .offset(y: motion.offset(.toast)).combined(with: .opacity))
+            .transition(reduceMotion ? .opacity : .offset(y: motion.offset(.toast)).combined(with: .scale(scale: motion.squash(.toast), anchor: .bottom)).combined(with: .opacity))
         }
       }
       .animation(motion.animation(.toast, reduced: reduceMotion, exiting: !copied), value: copied)
@@ -381,7 +381,9 @@ struct PanelView: View {
         rootRow(e)
         Divider().padding(.leading, 52)
       }
-    }, empty: { empty("暂无评论") }, tail: { EmptyView() },
+    }, empty: {
+      if !model.stateLoaded { DiscussionSkeleton() } else { empty("暂无评论") }
+    }, tail: { EmptyView() },
        viewportStore: discussionViewports.store(for: "comments"))
   }
   private func chat(_ root: Entry?) -> some View {
@@ -400,9 +402,10 @@ struct PanelView: View {
       actions: { e in
         if root != nil { reactionMenu(e.id) }
       }, footer: { e in
-        if root != nil && !e.reactions.isEmpty {
+        let reactions = model.effectiveReactions(for: e)
+        if root != nil && !reactions.isEmpty {
           reactionChips(e)
-        } else if root == nil && e.kind == "chat" && (!relatives(e).isEmpty || !e.reactions.isEmpty) {
+        } else if root == nil && e.kind == "chat" && (!relatives(e).isEmpty || !reactions.isEmpty) {
           Button { openDiscussion(e.id) } label: { summary(e) }
             .buttonStyle(.plain).accessibilityLabel("查看发言回复与回应")
         }
@@ -413,15 +416,19 @@ struct PanelView: View {
       viewportStore: root == nil ? roomChatViewport : nil)
       .id(identity)
       .overlay(alignment: .topLeading) {
-        if entries.isEmpty { empty("暂无发言").allowsHitTesting(false) }
+        if entries.isEmpty {
+          if !model.stateLoaded { DiscussionSkeleton().allowsHitTesting(false) }
+          else { empty("暂无发言").allowsHitTesting(false) }
+        }
       }
   }
   @ViewBuilder private func summary(_ entry: Entry) -> some View {
     let count = relatives(entry).count
-    if count > 0 || !entry.reactions.isEmpty {
+    let reactions = model.effectiveReactions(for: entry)
+    if count > 0 || !reactions.isEmpty {
       HStack(spacing: 8) {
         if count > 0 { Text("\(count) 条回复").monospacedDigit().lineLimit(1) }
-        ForEach(entry.reactions) { r in
+        ForEach(reactions) { r in
           Text("\(r.emoji) \(r.count)").monospacedDigit().lineLimit(1).fixedSize()
         }
       }.font(.caption).foregroundStyle(quiet)
@@ -492,7 +499,7 @@ struct PanelView: View {
           if interactions { reactionMenu(e.id) }
         }
         SharedBody(e.body, font: .systemFont(ofSize: 13), color: PanelPalette.primary, selectable: true)
-        if interactions && !e.reactions.isEmpty {
+        if interactions && !model.effectiveReactions(for: e).isEmpty {
           reactionChips(e)
         }
       }.frame(maxWidth: .infinity, alignment: .leading)
@@ -508,7 +515,7 @@ struct PanelView: View {
     }
   }
   @ViewBuilder private func chips(_ e: Entry) -> some View {
-    ForEach(e.reactions) { r in
+    ForEach(model.effectiveReactions(for: e)) { r in
       Button {
         model.react(r.emoji, to: e.id)
       } label: {

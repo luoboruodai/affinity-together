@@ -255,6 +255,10 @@ test("ten-character rooms deliver a fresh file to an empty guest before applying
   assert.equal((await guest.send("state")).doc.layers[0].name,"Edited during handoff");
   assert.ok(requests.some(r=>r.method==="PUT" && r.encrypted));
   assert.ok(requests.some(r=>r.method==="GET" && r.url.endsWith("/document") && r.encrypted));
+  const ownerProgress=(await owner.send("state")).events.filter(e=>e.type==="progress" && e.stage==="sharingDocument" && e.total>0);
+  const guestProgress=(await guest.send("state")).events.filter(e=>e.type==="progress" && e.stage==="downloadingDocument" && e.total>0);
+  assert.ok(ownerProgress.some(e=>e.loaded===e.total && e.total>0), "upload emits byte progress");
+  assert.ok(guestProgress.some(e=>e.loaded===e.total && e.total>0), "download emits byte progress");
   await owner.send("close"); assert.equal(backend.rooms.size,0);
   await assert.rejects(client().send("start",{mode:"join",relayURL:url,token,name:"Too late"}),e=>e.code==="ROOM_CLOSED");
 });

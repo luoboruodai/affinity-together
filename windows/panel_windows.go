@@ -60,6 +60,10 @@ const (
 	noticeCloseFirstID
 	noticeCloseSecondID
 	noticeCloseThirdID
+	infoSurfaceID
+	infoTextID
+	infoActionID
+	infoCloseID
 )
 
 type postIntent struct {
@@ -71,30 +75,33 @@ type panel struct {
 	controls                                                         map[int]uintptr
 	bridge                                                           coreBridge
 	cvs                                                              *canvas
-	ready, joined, joining, busy, leaving, owner, closed, recovering bool
-	me, token, title, status, issue, stage, tab, notice              string
-	thread                                                           int
-	point                                                            map[string]any
-	peers, entries, feed, display                                    []map[string]any
-	selected                                                         []any
-	drafts                                                           map[string]string
-	failures                                                         map[string]*postIntent
-	errors                                                           map[string]string
-	pending                                                          *postIntent
-	reactions                                                        map[string]map[string]any
-	reactionFail                                                     map[string]any
-	failedReactions                                                  map[string]map[string]any
-	wait, noticeUntil, recoveryStart, sentAt                         time.Time
-	lastStatus, lastView                                             string
-	presenceWidth                                                    int32
-	inbox                                                            replyInbox
-	seen                                                             map[int]int
-	arrivals                                                         map[int]time.Time
-	viewports                                                        map[string]discussionViewport
-	historyOpen                                                      bool
-	historyIDs                                                       []int
-	initialAlignment                                                 bool
-	noticeStarted                                                    time.Time
+	ready, joined, joining, busy, leaving, owner, closed, recovering, stateLoaded bool
+	me, token, title, status, issue, stage, tab, notice                           string
+	transferLoaded, transferTotal, transferETA                                    int
+	thread                                                                        int
+	point                                                                         map[string]any
+	peers, entries, feed, display                                                 []map[string]any
+	selected                                                                      []any
+	drafts                                                                        map[string]string
+	failures                                                                      map[string]*postIntent
+	errors                                                                        map[string]string
+	pending                                                                       *postIntent
+	reactions                                                                     map[string]map[string]any
+	optimisticReactions                                                           map[int]map[string]bool
+	reactionFail                                                                  map[string]any
+	failedReactions                                                               map[string]map[string]any
+	wait, noticeUntil, recoveryStart, sentAt, joinedAt                            time.Time
+	sendWait, resumeWait                                                          delayedFlag
+	lastStatus, lastView                                                          string
+	presenceWidth                                                                 int32
+	inbox                                                                         replyInbox
+	seen                                                                          map[int]int
+	arrivals                                                                      map[int]time.Time
+	viewports                                                                     map[string]discussionViewport
+	historyOpen, infoOpen, noticeSpread                                           bool
+	historyIDs                                                                    []int
+	initialAlignment                                                              bool
+	noticeStarted                                                                 time.Time
 	listOriginal                                                     uintptr
 	editOriginals                                                    map[uintptr]uintptr
 	editHints                                                        map[uintptr]string
@@ -143,13 +150,13 @@ func (p *panel) init() {
 	for _, c := range []struct {
 		id   int
 		name string
-	}{{joinID, "加入房间"}, {createID, "创建房间"}, {submitID, "加入房间"}, {cancelID, "取消"}, {inviteID, "＋"}, {alignID, "对齐画布"}, {commentsID, "评论"}, {chatID, "发言"}, {activityID, "动态"}, {sendID, "发送"}, {leaveID, "离开房间"}, {backID, "返回"}, {markID, "画布选点"}, {reactionID, "表情"}, {retryID, "重试"}, {membersID, "在线成员"}, {historyID, "回复提醒"}, {roomMenuID, "房间菜单"}, {statusID, ""}, {historyCloseID, "收起回复提醒"}, {toastID, "已复制房间令牌"}, {noticeFirstID, ""}, {noticeSecondID, ""}, {noticeThirdID, ""}, {noticeCloseFirstID, "收起这条提醒"}, {noticeCloseSecondID, "收起这条提醒"}, {noticeCloseThirdID, "收起这条提醒"}} {
+	}{{joinID, "加入房间"}, {createID, "创建房间"}, {submitID, "加入房间"}, {cancelID, "取消"}, {inviteID, "＋"}, {alignID, "对齐画布"}, {commentsID, "评论"}, {chatID, "发言"}, {activityID, "动态"}, {sendID, "发送"}, {leaveID, "离开房间"}, {backID, "返回"}, {markID, "画布选点"}, {reactionID, "表情"}, {retryID, "重试"}, {membersID, "在线成员"}, {historyID, "回复提醒"}, {roomMenuID, "房间菜单"}, {statusID, ""}, {historyCloseID, "收起回复提醒"}, {toastID, "已复制房间令牌"}, {noticeFirstID, ""}, {noticeSecondID, ""}, {noticeThirdID, ""}, {noticeCloseFirstID, "收起这条提醒"}, {noticeCloseSecondID, "收起这条提醒"}, {noticeCloseThirdID, "收起这条提醒"}, {infoActionID, "检查并恢复"}, {infoCloseID, "关闭提示"}} {
 		p.add(c.id, "BUTTON", c.name, 0x1000b)
 	}
 	for _, c := range []struct {
 		id int
 		t  string
-	}{{titleID, "Together"}, {nameLabel, "你的名字"}, {tokenLabel, "邀请令牌"}, {onlineCountID, ""}, {historySurfaceID, ""}, {historyTitleID, "回复提醒"}, {lobbyHelpID, ""}, {emptyID, ""}} {
+	}{{titleID, "Together"}, {nameLabel, "你的名字"}, {tokenLabel, "邀请令牌"}, {onlineCountID, ""}, {historySurfaceID, ""}, {historyTitleID, "回复提醒"}, {lobbyHelpID, ""}, {emptyID, ""}, {infoSurfaceID, ""}, {infoTextID, ""}} {
 		p.add(c.id, "STATIC", c.t, 0x80)
 	}
 	p.editOriginals = map[uintptr]uintptr{}
@@ -319,8 +326,19 @@ func (p *panel) action(id int) {
 			p.bridge.send(map[string]any{"op": "cancel"})
 		}
 	case statusID:
-		if text := p.waitText(); text != "" {
-			ui32.NewProc("MessageBoxW").Call(p.h, addr(ptr(text)), addr(ptr("协作提示")), 0x40)
+		if p.joined && (p.status != "" || p.issue != "") {
+			p.infoOpen = !p.infoOpen
+			p.historyOpen = false
+			p.layoutFeedback()
+		}
+	case infoCloseID:
+		p.infoOpen = false
+		p.layoutFeedback()
+	case infoActionID:
+		if p.status != "" && !p.recovering && !p.closed {
+			p.recovering = true
+			p.recoveryStart = time.Now()
+			p.bridge.send(map[string]any{"op": "resume"})
 		}
 	case roomMenuID:
 		p.roomMenu()
@@ -334,11 +352,9 @@ func (p *panel) action(id int) {
 		}
 	case alignID:
 		if p.status != "" || p.issue != "" {
-			text := p.status
-			if text == "" {
-				text = p.issue
-			}
-			ui32.NewProc("MessageBoxW").Call(p.h, addr(ptr(text)), addr(ptr("协作连接提示")), 0x40)
+			p.infoOpen = !p.infoOpen
+			p.historyOpen = false
+			p.layoutFeedback()
 			return
 		}
 		if !p.closed {
@@ -411,7 +427,7 @@ func (p *panel) memberMenu() {
 	}
 	var button uiRect
 	ui32.NewProc("GetWindowRect").Call(p.controls[membersID], addr(&button))
-	ui32.NewProc("TrackPopupMenu").Call(menu, 0x120, signed(button.L), signed(button.B+dpi(4)), 0, p.h, 0)
+	ui32.NewProc("TrackPopupMenu").Call(menu, 0x120, signed(button.L), signed(button.B+dpi(8)), 0, p.h, 0)
 }
 
 func (p *panel) layoutPresence() {
@@ -442,11 +458,24 @@ func (p *panel) update(m map[string]any) {
 		op := str(m, "operation")
 		if op == "start" && p.busy {
 			p.stage = str(m, "stage")
+			if total := num(m, "total"); total > 0 {
+				p.transferTotal = total
+				p.transferLoaded = num(m, "loaded")
+				p.transferETA = num(m, "eta")
+			} else {
+				p.transferTotal = 0
+				p.transferLoaded = 0
+				p.transferETA = 0
+			}
+		} else if op == "start" && !yes(m, "active") {
+			p.transferTotal = 0
+			p.transferLoaded = 0
+			p.transferETA = 0
 		}
 		if op == "resume" {
 			p.recovering = yes(m, "active")
 		}
-		if op == "sync" && waitProfile == "full" {
+		if op == "sync" {
 			if yes(m, "active") {
 				p.stage = str(m, "message")
 			} else {
@@ -457,22 +486,33 @@ func (p *panel) update(m map[string]any) {
 		p.busy = false
 		p.issue = ""
 		p.stage = ""
+		p.transferTotal = 0
+		p.transferLoaded = 0
+		p.transferETA = 0
 	case "joined":
 		p.initialAlignment = true
 		p.joined = true
+		p.stateLoaded = false
+		p.joinedAt = time.Now()
 		p.busy = false
 		p.leaving = false
 		p.closed = false
+		p.infoOpen = false
 		p.owner = yes(m, "ownsRoom")
 		p.title = str(m, "title")
 		p.token = str(m, "token")
 		p.me = str(m, "id")
 		p.issue = ""
 		p.stage = ""
+		p.transferTotal = 0
+		p.transferLoaded = 0
+		p.transferETA = 0
+		p.optimisticReactions = map[int]map[string]bool{}
 		p.switchDraft()
 		p.cvs.update(m)
 		p.render(true)
 	case "state":
+		p.stateLoaded = true
 		p.peers = objs(m["peers"])
 		incoming := objs(m["entries"])
 		visibleRoot := 0
@@ -528,12 +568,18 @@ func (p *panel) update(m map[string]any) {
 				p.tell("已发送")
 			}
 		}
+		if r, ok := p.reactions[id]; ok {
+			if target := num(r, "target"); target > 0 && p.optimisticReactions != nil {
+				delete(p.optimisticReactions[target], str(r, "text"))
+			}
+		}
 		delete(p.reactions, id)
 		delete(p.failedReactions, id)
 		p.reactionFail = p.firstReactionFailure()
 	case "resumed":
 		p.recovering = false
 		p.issue = ""
+		p.infoOpen = false
 	case "error":
 		msg := str(m, "message")
 		id := str(m, "requestId")
@@ -544,6 +590,9 @@ func (p *panel) update(m map[string]any) {
 		} else {
 			p.issue = msg
 			if r := p.reactions[id]; r != nil {
+				if target := num(r, "target"); target > 0 && p.optimisticReactions != nil {
+					delete(p.optimisticReactions[target], str(r, "text"))
+				}
 				p.reactionFail = r
 				if p.failedReactions == nil {
 					p.failedReactions = map[string]map[string]any{}
@@ -555,10 +604,19 @@ func (p *panel) update(m map[string]any) {
 		p.busy = false
 		p.recovering = false
 		p.leaving = false
+		p.transferTotal = 0
+		p.transferLoaded = 0
+		p.transferETA = 0
 	case "left", "stopped":
 		p.initialAlignment = false
 		p.cvs.close()
 		p.joined = false
+		p.stateLoaded = false
+		p.infoOpen = false
+		p.transferTotal = 0
+		p.transferLoaded = 0
+		p.transferETA = 0
+		p.optimisticReactions = map[int]map[string]bool{}
 		p.busy = false
 		p.leaving = false
 		p.recovering = false
@@ -606,13 +664,25 @@ func (p *panel) waitText() string {
 		if p.issue != "" {
 			return p.issue
 		}
+		if p.busy && p.transferTotal > 0 && age >= 300*time.Millisecond {
+			s := map[string]string{"sharingDocument": "正在上传房间文档", "downloadingDocument": "正在下载房主文档"}[p.stage]
+			if s == "" {
+				s = "正在传输协作文档"
+			}
+			pct := int(math.Round(100 * float64(p.transferLoaded) / float64(max(1, p.transferTotal))))
+			eta := "正在估算…"
+			if p.transferETA > 0 {
+				eta = fmt.Sprintf("约 %d 秒", p.transferETA)
+			}
+			return fmt.Sprintf("%s %d%% (%s/%s · %s)", s, pct, formatBytes(p.transferLoaded), formatBytes(p.transferTotal), eta)
+		}
 		if p.busy && age >= time.Second {
 			s := map[string]string{"readingDocument": "正在读取 Affinity 文档", "creatingRoom": "正在创建房间", "joiningRoom": "正在核对文档并加入房间", "resolvingInvite": "正在查找房间", "sharingDocument": "正在准备共享文档", "downloadingDocument": "正在下载房主文档", "openingDocument": "正在打开协作文档"}[p.stage]
 			if s == "" {
 				s = "正在连接房间"
 			}
 			if age >= 10*time.Second {
-				s += "，仍可取消"
+				s += "，耗时较长，仍可取消"
 			}
 			return s
 		}
@@ -719,14 +789,24 @@ func (p *panel) refresh() {
 		p.noteRead()
 		p.layoutFeedback()
 		if len(p.display) == 0 {
-			show(p.controls[emptyID], true)
+			if !p.stateLoaded && time.Since(p.joinedAt) >= 300*time.Millisecond {
+				p.text(emptyID, "")
+				show(p.controls[emptyID], false)
+				invalidate(p.controls[listID])
+			} else {
+				p.text(emptyID, map[string]string{"comments": "暂无评论", "chat": "暂无发言", "activity": "暂无动态"}[p.tab])
+				show(p.controls[emptyID], true)
+			}
 		}
 		show(p.controls[retryID], p.errors[p.key()] != "" || p.reactionFail != nil || p.status != "" && !p.closed)
 	} else {
 		enabled(p.controls[submitID], p.ready && !p.busy && strings.TrimSpace(getText(p.controls[nameID])) != "" && (!p.joining || strings.TrimSpace(getText(p.controls[tokenID])) != ""))
+		enabled(p.controls[nameID], !p.busy)
+		enabled(p.controls[tokenID], !p.busy)
 		show(p.controls[cancelID], p.busy)
 		if p.busy {
 			invalidate(p.controls[submitID])
+			invalidate(p.controls[statusID])
 		}
 	}
 }
@@ -1107,14 +1187,17 @@ func (p *panel) drawItem(d *uiDraw) {
 	var spin bool
 	if id == submitID && p.busy {
 		age := time.Since(p.wait)
-		spin = age >= 300*time.Millisecond && age < time.Second
+		spin = age >= 300*time.Millisecond && age < time.Second && p.transferTotal == 0
 	}
-	if id == sendID && p.pending != nil && time.Since(p.sentAt) >= 300*time.Millisecond {
+	if id == sendID && p.sendWait.update(p.pending != nil, time.Now()) {
 		if waitProfile == "full" {
 			value = "发送中"
 		} else {
 			spin = true
 		}
+	}
+	if id == infoActionID && p.resumeWait.update(p.recovering, time.Now()) {
+		spin = true
 	}
 	font := panelFont
 	if sel || active {
@@ -1175,7 +1258,7 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			}
 			return 0
 		}
-		if code == 0 && id >= titleID && id <= noticeCloseThirdID {
+		if code == 0 && id >= titleID && id <= infoCloseID {
 			ui.action(id)
 			return 0
 		}
@@ -1194,8 +1277,11 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 					break
 				}
 			}
-			if ui.pending != nil {
+			if ui.pending != nil || ui.sendWait.visible {
 				invalidate(ui.controls[sendID])
+			}
+			if ui.recovering || ui.resumeWait.visible {
+				invalidate(ui.controls[infoActionID])
 			}
 		}
 		return 0
@@ -1292,7 +1378,7 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		}
 	case 0x138, 0x133, 0x134:
 		color := bg
-		if l == ui.controls[historySurfaceID] || l == ui.controls[historyTitleID] {
+		if l == ui.controls[historySurfaceID] || l == ui.controls[historyTitleID] || l == ui.controls[infoSurfaceID] || l == ui.controls[infoTextID] {
 			color = fieldBg
 		}
 		if msg == 0x133 {
@@ -1372,6 +1458,11 @@ func main() {
 			break
 		}
 		if m.ID == 0x100 && m.W == 27 {
+			if ui.infoOpen {
+				ui.infoOpen = false
+				ui.layoutFeedback()
+				continue
+			}
 			if ui.historyOpen {
 				ui.historyOpen = false
 				ui.layoutFeedback()

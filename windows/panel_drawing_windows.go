@@ -80,11 +80,45 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 			drawLayersIcon(dc, r.L+dpi(7), (r.T+r.B)/2, muted)
 			tr.L += dpi(20)
 		}
+		if !p.joined && p.busy && p.transferTotal > 0 {
+			barTop := r.B - dpi(8)
+			bar := uiRect{r.L, barTop, r.R, barTop + dpi(4)}
+			rounded(dc, bar, chipMineBg, dpi(2))
+			frac := math.Min(1, math.Max(0, float64(p.transferLoaded)/float64(max(1, p.transferTotal))))
+			fillW := max(dpi(4), int32(math.Round(float64(bar.R-bar.L)*frac)))
+			rounded(dc, uiRect{bar.L, bar.T, min(bar.R, bar.L+fillW), bar.B}, accent, dpi(2))
+			tr.B = barTop - dpi(4)
+		}
 		flags := uint32(0x10 | 0x8000)
 		if p.joined && !isErr {
 			flags = 0x24 | 0x8000
 		}
 		label(dc, text, &tr, smallFont, color, flags)
+		return true
+	}
+	if id == infoCloseID {
+		fill(dc, r, fieldBg)
+		label(dc, "×", &r, panelFont, muted, 0x25)
+		return true
+	}
+	if id == infoActionID {
+		fill(dc, r, fieldBg)
+		fg := bg
+		bgc := accent
+		if d.State&4 != 0 && !p.recovering {
+			bgc = chipBg
+			fg = muted
+		}
+		rounded(dc, r, bgc, dpi(8))
+		if p.resumeWait.update(p.recovering, time.Now()) {
+			angle := -math.Pi / 2
+			if !p.reduceMotion {
+				angle += float64(time.Now().UnixMilli()%900) * (2 * math.Pi / 900)
+			}
+			drawWaitArc(dc, (r.L+r.R)/2, (r.T+r.B)/2, angle, fg)
+		} else {
+			label(dc, getText(d.Window), &r, panelBoldFont, fg, 0x25)
+		}
 		return true
 	}
 	if id == historyID {
@@ -228,8 +262,41 @@ func layoutMessageByline(dc uintptr, row uiRect, name, clock string, mine bool) 
 	return messageBylineFrames{avatar, nameBox, clockBox}
 }
 
-func drawReactionChips(dc uintptr, e map[string]any, x, y, maxRight int32, mineAlign bool) int32 {
-	reactions := objs(e["reactions"])
+func (p *panel) effectiveReactions(e map[string]any) []map[string]any {
+	base := objs(e["reactions"])
+	pending := p.optimisticReactions[num(e, "id")]
+	if len(pending) == 0 {
+		return base
+	}
+	out := make([]map[string]any, 0, len(base)+len(pending))
+	seen := map[string]bool{}
+	for _, r := range base {
+		emoji := str(r, "emoji")
+		seen[emoji] = true
+		count := num(r, "count")
+		mine := yes(r, "mine")
+		if wanted, ok := pending[emoji]; ok && wanted != mine {
+			if wanted {
+				count++
+			} else {
+				count--
+			}
+			mine = wanted
+		}
+		if count > 0 {
+			out = append(out, map[string]any{"emoji": emoji, "count": count, "mine": mine})
+		}
+	}
+	for emoji, wanted := range pending {
+		if !seen[emoji] && wanted {
+			out = append(out, map[string]any{"emoji": emoji, "count": 1, "mine": true})
+		}
+	}
+	return out
+}
+
+func (p *panel) drawReactionChips(dc uintptr, e map[string]any, x, y, maxRight int32, mineAlign bool) int32 {
+	reactions := p.effectiveReactions(e)
 	if len(reactions) == 0 {
 		return y
 	}
@@ -336,8 +403,8 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 		body := uiRect{contentL, y, r.R - dpi(16), min(r.B-dpi(8), y+bh)}
 		label(dc, str(e, "body"), &body, panelFont, ink, 0x10)
 		y = body.B + dpi(6)
-		if len(objs(e["reactions"])) > 0 {
-			drawReactionChips(dc, e, contentL, y, r.R-dpi(16), false)
+		if len(p.effectiveReactions(e)) > 0 {
+			p.drawReactionChips(dc, e, contentL, y, r.R-dpi(16), false)
 		}
 		if num(e, "id") == p.thread {
 			fill(dc, uiRect{r.L, r.B - dpi(1), r.R, r.B}, dividerBg)
@@ -386,8 +453,8 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 	if p.thread == 0 && p.unread(num(e, "id")) {
 		drawCircle(dc, bubble.R-dpi(4), bubble.T-dpi(2), dpi(6), accent, 0, 0)
 	}
-	if p.thread > 0 && len(objs(e["reactions"])) > 0 {
-		drawReactionChips(dc, e, x, bubble.B+dpi(6), r.R-sideInset, own)
+	if p.thread > 0 && len(p.effectiveReactions(e)) > 0 {
+		p.drawReactionChips(dc, e, x, bubble.B+dpi(6), r.R-sideInset, own)
 	} else if summary := p.entrySummary(e); summary != "" {
 		footer := uiRect{x + dpi(4), bubble.B + dpi(4), r.R - sideInset, r.B}
 		flags := uint32(0x24)
@@ -423,6 +490,20 @@ func editPlaceholderProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 }
 
 func discussionListProc(h uintptr, msg uint32, w, l uintptr) uintptr {
+	if msg == 0x14 && len(ui.display) == 0 && !ui.stateLoaded && ui.joined && time.Since(ui.joinedAt) >= 300*time.Millisecond {
+		r := client(h)
+		fill(w, r, bg)
+		skel := rgb(45, 47, 49)
+		for i := int32(0); i < 3; i++ {
+			y := dpi(12) + i*dpi(82)
+			drawCircle(w, dpi(16), y, dpi(27), skel, 0, 0)
+			rounded(w, uiRect{dpi(55), y + dpi(2), dpi(155), y + dpi(12)}, skel, dpi(5))
+			rounded(w, uiRect{dpi(55), y + dpi(20), min(r.R-dpi(16), dpi(240-i*18)), y + dpi(32)}, skel, dpi(6))
+			rounded(w, uiRect{dpi(55), y + dpi(40), min(r.R-dpi(16), dpi(190)), y + dpi(52)}, skel, dpi(6))
+			fill(w, uiRect{dpi(52), y + dpi(72), r.R, y + dpi(73)}, dividerBg)
+		}
+		return 1
+	}
 	result, _, _ := ui32.NewProc("CallWindowProcW").Call(ui.listOriginal, h, uintptr(msg), w, l)
 	if msg == 0x202 || msg == 0x205 {
 		hit := send(h, 0x1a9, 0, l)
@@ -457,7 +538,9 @@ func (p *panel) emojiMenuFor(target int, trigger uintptr) {
 	var triggerBox uiRect
 	ui32.NewProc("GetWindowRect").Call(trigger, addr(&triggerBox))
 	if pt.X < triggerBox.L || pt.X > triggerBox.R || pt.Y < triggerBox.T || pt.Y > triggerBox.B {
-		pt = uiPoint{triggerBox.R, triggerBox.T}
+		pt = uiPoint{triggerBox.R, triggerBox.T - dpi(8)}
+	} else {
+		pt.Y += dpi(8)
 	}
 	choice, _, _ := ui32.NewProc("TrackPopupMenu").Call(menu, 0x120, signed(pt.X), signed(pt.Y), 0, p.h, 0)
 	if choice == 0 || int(choice) > len(symbols) {
@@ -480,6 +563,27 @@ func (p *panel) emojiMenuFor(target int, trigger uintptr) {
 			delete(p.failedReactions, id)
 			break
 		}
+	}
+	if target > 0 {
+		if p.optimisticReactions == nil {
+			p.optimisticReactions = map[int]map[string]bool{}
+		}
+		if p.optimisticReactions[target] == nil {
+			p.optimisticReactions[target] = map[string]bool{}
+		}
+		currentMine := false
+		for _, entry := range p.entries {
+			if num(entry, "id") == target {
+				for _, r := range p.effectiveReactions(entry) {
+					if str(r, "emoji") == symbols[choice-1] {
+						currentMine = yes(r, "mine")
+					}
+				}
+				break
+			}
+		}
+		p.optimisticReactions[target][symbols[choice-1]] = !currentMine
+		invalidate(p.controls[listID])
 	}
 	p.reactionFail = p.firstReactionFailure()
 	p.reactions[req] = packet

@@ -26,8 +26,9 @@ export class Session {
   checkActive() {
     if (this.ended || this.abort.signal.aborted) throw Object.assign(Error("连接已取消"), { code: "CANCELLED" });
   }
-  progress(operation, stage, message, active = true) {
-    if (!this.ended || operation === "leave") this.emit({ type: "progress", operation, stage, message, active });
+  progress(operation, stage, message, active = true, extra = null) {
+    if (!this.ended || operation === "leave")
+      this.emit({ type: "progress", operation, stage, message, active, ...(extra || {}) });
   }
   async waiting(task) {
     this.checkActive();
@@ -60,7 +61,8 @@ export class Session {
       this.progress("start","downloadingDocument","正在接收房主的文档…");
       received = true;
       opened = await receiveCopy(this.host,this.endpoint,room.document,signal,() =>
-        this.progress("start","openingDocument","正在 Affinity 中打开房间文档…"));
+        this.progress("start","openingDocument","正在 Affinity 中打开房间文档…"),
+        stats => this.progress("start","downloadingDocument","正在接收房主的文档…",true,stats));
     } else if (mode === "join") this.endpoint = decodeInvite(token);
     this.checkActive();
     this.progress("start","readingDocument","正在读取 Affinity 文档…");
@@ -89,7 +91,8 @@ export class Session {
           if (copy) {
             if (this.endpoint.relayURL !== this.relayURL || !isRoomCode(created.code)) throw Error("房间服务尚未启用文档共享");
             this.progress("start","sharingDocument","正在上传房间文档…");
-            await uploadCopy(copy,this.endpoint,this.ownerKey,signal);
+            await uploadCopy(copy,this.endpoint,this.ownerKey,signal,
+              stats => this.progress("start","sharingDocument","正在上传房间文档…",true,stats));
           }
           this.invite = copy ? created.code : created.token;
         } finally { if (copy) await copy.remove(); }

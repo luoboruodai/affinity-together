@@ -178,13 +178,21 @@ func (p *panel) layoutFeedback() {
 	r := client(p.h)
 	gap := dpi(16)
 	width := min(dpi(292), r.R-2*gap)
+	composerTop := r.B - dpi(48)
+	if p.tab == "comments" && p.thread == 0 {
+		composerTop = r.B - dpi(76)
+	} else if p.tab == "activity" {
+		composerTop = r.B - dpi(36)
+	}
+	contentTop := dpi(134)
+	safeBottom := composerTop - gap
 	p.text(historyID, fmt.Sprintf("回复提醒，%d 条未读", p.inbox.unread()))
 	for _, id := range []int{historyListID, historyTitleID, historyCloseID, historySurfaceID} {
 		show(p.controls[id], p.historyOpen)
 	}
 	if p.historyOpen {
-		x, y := r.R-gap-width, dpi(46)
-		height := min(dpi(300), max(dpi(96), r.B-y-dpi(88)))
+		x, y := r.R-gap-width, contentTop+dpi(8)
+		height := min(dpi(280), max(dpi(96), safeBottom-y))
 		move(p.controls[historySurfaceID], x, y, width, height)
 		move(p.controls[historyTitleID], x+dpi(12), y+dpi(10), width-dpi(60), dpi(24))
 		move(p.controls[historyCloseID], x+width-dpi(36), y+dpi(6), dpi(28), dpi(28))
@@ -193,25 +201,64 @@ func (p *panel) layoutFeedback() {
 			ui32.NewProc("SetWindowPos").Call(p.controls[id], 0, 0, 0, 0, 0, 0x13)
 		}
 	}
+	issueText := p.status
+	if issueText == "" {
+		issueText = p.issue
+	}
+	showInfo := p.infoOpen && issueText != "" && !p.historyOpen
+	for _, id := range []int{infoSurfaceID, infoTextID, infoCloseID} {
+		show(p.controls[id], showInfo)
+	}
+	show(p.controls[infoActionID], showInfo && p.status != "" && !p.closed)
+	if showInfo {
+		iw := min(dpi(248), r.R-2*gap)
+		ih := dpi(88)
+		if p.status != "" && !p.closed {
+			ih = dpi(124)
+		}
+		ix, iy := r.R-gap-iw, dpi(84)
+		if iy+ih > safeBottom {
+			ih = max(dpi(72), safeBottom-iy)
+		}
+		p.text(infoTextID, issueText)
+		move(p.controls[infoSurfaceID], ix, iy, iw, ih)
+		move(p.controls[infoCloseID], ix+iw-dpi(34), iy+dpi(6), dpi(26), dpi(26))
+		move(p.controls[infoTextID], ix+dpi(12), iy+dpi(12), iw-dpi(52), ih-dpi(52))
+		if p.status != "" && !p.closed {
+			move(p.controls[infoActionID], ix+dpi(12), iy+ih-dpi(38), dpi(104), dpi(28))
+			enabled(p.controls[infoActionID], !p.recovering)
+		}
+		for _, id := range []int{infoSurfaceID, infoTextID, infoCloseID, infoActionID} {
+			if id != infoActionID || (p.status != "" && !p.closed) {
+				ui32.NewProc("SetWindowPos").Call(p.controls[id], 0, 0, 0, 0, 0, 0x13)
+			}
+		}
+	}
+	toastVisible := p.notice == "已复制房间令牌" && time.Now().Before(p.noticeUntil)
+	noticeBottom := safeBottom
+	if toastVisible {
+		noticeBottom = composerTop - dpi(72)
+	}
 	cards := p.inbox.cards()
 	for i := 0; i < 3; i++ {
 		open, close := p.controls[noticeFirstID+i], p.controls[noticeCloseFirstID+i]
-		visible := i < len(cards) && !p.historyOpen
+		visible := i < len(cards) && !p.historyOpen && !showInfo
 		show(open, visible)
 		show(close, visible)
 		if !visible {
 			continue
 		}
 		card := cards[i]
-		x, y := r.R-gap-width, dpi(148)+int32(i)*dpi(104)
-		if y+dpi(96) > r.B-dpi(88) {
+		x, y := r.R-gap-width, contentTop+dpi(14)+int32(i)*dpi(104)
+		if y+dpi(96) > noticeBottom {
 			show(open, false)
 			show(close, false)
 			continue
 		}
 		offset := int32(0)
 		if !p.reduceMotion {
-			offset = int32(math.Round(-12 * math.Max(0, 1-time.Since(card.arrival).Seconds()/.28)))
+			prog := springProgress(time.Since(card.arrival).Seconds(), 30)
+			offset = int32(math.Round(-12 * (1 - prog)))
 		}
 		move(open, x, y+offset, width, dpi(96))
 		move(close, x+width-dpi(34), y+dpi(8)+offset, dpi(26), dpi(26))
@@ -220,19 +267,13 @@ func (p *panel) layoutFeedback() {
 		ui32.NewProc("SetWindowPos").Call(close, 0, 0, 0, 0, 0, 0x13)
 		invalidate(open)
 	}
-	visible := p.notice == "已复制房间令牌" && time.Now().Before(p.noticeUntil)
-	show(p.controls[toastID], visible)
-	if visible {
+	show(p.controls[toastID], toastVisible)
+	if toastVisible {
 		toastWidth := min(dpi(196), r.R-2*gap)
-		composerTop := r.B - dpi(48)
-		if p.tab == "comments" && p.thread == 0 {
-			composerTop = r.B - dpi(76)
-		} else if p.tab == "activity" {
-			composerTop = r.B - dpi(36)
-		}
 		offset := int32(0)
 		if !p.reduceMotion {
-			offset = int32(math.Round(8 * math.Max(0, 1-time.Since(p.noticeStarted).Seconds()/.22)))
+			prog := springProgress(time.Since(p.noticeStarted).Seconds(), 30)
+			offset = int32(math.Round(12 * (1 - prog)))
 		}
 		move(p.controls[toastID], (r.R-toastWidth)/2, composerTop-dpi(56)+offset, toastWidth, dpi(40))
 		ui32.NewProc("SetWindowPos").Call(p.controls[toastID], 0, 0, 0, 0, 0, 0x13)

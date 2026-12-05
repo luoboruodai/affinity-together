@@ -238,3 +238,37 @@ func TestWindowsPaletteAndAvatarsMatchMacDarkSpec(t *testing.T) {
 		t.Fatalf("rounded rect drew unexpected border pixel: %x (want %x)", edge, fieldBg)
 	}
 }
+
+func TestDelayedFlagSpringAndOptimisticReactions(t *testing.T) {
+	var flag delayedFlag
+	start := time.Now()
+	if flag.update(true, start) {
+		t.Fatal("delayedFlag must stay hidden before 300ms")
+	}
+	if flag.update(true, start.Add(290*time.Millisecond)) {
+		t.Fatal("delayedFlag appeared too early")
+	}
+	if !flag.update(true, start.Add(310*time.Millisecond)) {
+		t.Fatal("delayedFlag did not appear after 300ms")
+	}
+	if !flag.update(false, start.Add(500*time.Millisecond)) {
+		t.Fatal("delayedFlag dismissed before 500ms minimum")
+	}
+	if flag.update(false, start.Add(820*time.Millisecond)) {
+		t.Fatal("delayedFlag did not dismiss after 500ms minimum")
+	}
+	if p := springProgress(0.18, 30); p <= 0.8 || p > 1.25 {
+		t.Fatalf("unexpected spring progress at 180ms: %v", p)
+	}
+	p := panel{optimisticReactions: map[int]map[string]bool{7: {"👍": true}}}
+	entry := map[string]any{"id": float64(7), "reactions": []any{}}
+	got := p.effectiveReactions(entry)
+	if len(got) != 1 || str(got[0], "emoji") != "👍" || num(got[0], "count") != 1 || !yes(got[0], "mine") {
+		t.Fatalf("optimistic reaction failed: %#v", got)
+	}
+	p.optimisticReactions[7]["👍"] = false
+	entry["reactions"] = []any{map[string]any{"emoji": "👍", "count": float64(1), "mine": true}}
+	if len(p.effectiveReactions(entry)) != 0 {
+		t.Fatal("optimistic reaction withdrawal did not remove single count")
+	}
+}

@@ -50,12 +50,36 @@ enum CanvasRoom {
     return available.insetBy(dx: 16, dy: 16)
   }
 
+  // Choose among 8 placements (above, below, left, right and 4 corners) inside room,
+  // avoiding covering the trigger source whenever any placement has full clearance.
   static func place(_ size: CGSize, near source: CGRect, in room: CGRect, gap: CGFloat = 8) -> CGRect {
     let w = min(size.width, room.width), h = min(size.height, room.height)
-    let above = room.maxY - source.maxY - gap, below = source.minY - gap - room.minY
-    let y = above >= h || above >= below ? source.maxY + gap : source.minY - h - gap
-    return CGRect(x: max(room.minX, min(source.minX, room.maxX - w)),
-                  y: max(room.minY, min(y, room.maxY - h)), width: w, height: h)
+    let candidates: [CGPoint] = [
+      CGPoint(x: source.minX, y: source.maxY + gap),                          // above-left
+      CGPoint(x: source.maxX - w, y: source.maxY + gap),                      // above-right
+      CGPoint(x: source.minX, y: source.minY - h - gap),                      // below-left
+      CGPoint(x: source.maxX - w, y: source.minY - h - gap),                  // below-right
+      CGPoint(x: source.maxX + gap, y: source.midY - h / 2),                  // right
+      CGPoint(x: source.minX - w - gap, y: source.midY - h / 2),              // left
+      CGPoint(x: source.maxX + gap, y: source.maxY + gap),                    // top-right corner
+      CGPoint(x: source.minX - w - gap, y: source.minY - h - gap),            // bottom-left corner
+    ]
+    func clamp(_ pt: CGPoint) -> CGRect {
+      CGRect(x: max(room.minX, min(pt.x, room.maxX - w)),
+             y: max(room.minY, min(pt.y, room.maxY - h)), width: w, height: h)
+    }
+    var best = clamp(candidates[0])
+    var bestScore = CGFloat.greatestFiniteMagnitude
+    for pt in candidates {
+      let rect = clamp(pt)
+      let overlap = rect.intersection(source)
+      let overlapArea = overlap.isNull ? 0 : overlap.width * overlap.height
+      let shift = hypot(rect.minX - pt.x, rect.minY - pt.y)
+      let dist = hypot(rect.midX - source.midX, rect.midY - source.midY)
+      let score = overlapArea * 1000 + shift * 8 + dist
+      if score < bestScore { bestScore = score; best = rect }
+    }
+    return best
   }
 }
 
@@ -84,25 +108,37 @@ final class CanvasPopup: NSPanel {
   private func fade(to alpha: CGFloat, exit: Bool, completion: @escaping () -> Void) {
     let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     let duration = reduced ? 0.15 : TogetherMotion.shared.duration(.preview, exiting: exit)
+    let curve = exit ? CAMediaTimingFunction(name: .easeIn) : CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
     if let view = contentView {
       view.wantsLayer = true
       if let layer = view.layer {
-        let key = "transform.translation.y"
-        if reduced { layer.removeAnimation(forKey: key) }
-        else {
-          let move = CABasicAnimation(keyPath: key)
+        let keyY = "transform.translation.y"
+        let keyS = "transform.scale"
+        if reduced {
+          layer.removeAnimation(forKey: keyY)
+          layer.removeAnimation(forKey: keyS)
+        } else {
           let distance = TogetherMotion.shared.offset(.preview)
-          move.fromValue = !exit && startFromEdge ? -distance : (layer.presentation()?.value(forKeyPath: key) as? CGFloat ?? 0)
+          let startScale = TogetherMotion.shared.squash(.preview)
+          let move = CABasicAnimation(keyPath: keyY)
+          move.fromValue = !exit && startFromEdge ? -distance : (layer.presentation()?.value(forKeyPath: keyY) as? CGFloat ?? 0)
           move.toValue = exit ? -distance : 0
           move.duration = duration
-          move.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
-          layer.add(move, forKey: key)
+          move.timingFunction = curve
+          layer.add(move, forKey: keyY)
+
+          let scale = CABasicAnimation(keyPath: keyS)
+          scale.fromValue = !exit && startFromEdge ? startScale : (layer.presentation()?.value(forKeyPath: keyS) as? CGFloat ?? 1)
+          scale.toValue = exit ? startScale : 1
+          scale.duration = duration
+          scale.timingFunction = curve
+          layer.add(scale, forKey: keyS)
         }
       }
     }
     NSAnimationContext.runAnimationGroup { ctx in
-      ctx.duration = duration
-      ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+      ctx.duration = exit ? duration : max(0.08, duration * 0.72)
+      ctx.timingFunction = curve
       self.animator().alphaValue = alpha
     } completionHandler: { completion() }
   }
