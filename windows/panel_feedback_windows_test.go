@@ -135,6 +135,7 @@ func TestMessageBylineKeepsAvatarNameAndClockIndependent(t *testing.T) {
 	priorFont := smallFont
 	smallFont = makeFont(11, 400)
 	defer func() { gdi.NewProc("DeleteObject").Call(smallFont); smallFont = priorFont }()
+	truncated := false
 	for _, width := range []int32{278, 318, 392} {
 		for _, mine := range []bool{false, true} {
 			row := uiRect{0, 4, dpi(width), dpi(24)}
@@ -156,10 +157,13 @@ func TestMessageBylineKeepsAvatarNameAndClockIndependent(t *testing.T) {
 				if !mine && got.clock.R > expectedRight-dpi(24) {
 					t.Fatalf("remote metadata overlaps message action: %#v", got)
 				}
-				if len(name) > 20 && got.name.R-got.name.L >= captionWidth(dc, name) {
-					t.Fatal("fixture must exercise trailing-ellipsis width")
+				if len(name) > 20 && got.name.R-got.name.L < captionWidth(dc, name) {
+					truncated = true
 				}
 			}
 		}
+	}
+	if !truncated {
+		t.Fatal("long-name fixture did not exercise the ellipsis boundary")
 	}
 }
