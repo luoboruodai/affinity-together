@@ -217,10 +217,12 @@ struct DiscussionList<Row: View, Placeholder: View, Tail: View>: View {
     ScrollView {
         VStack(alignment: .leading, spacing: 0) {
           if entries.isEmpty { empty() }
-          ForEach(entries) { entry in
+          ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+            let hidden = incoming.contains(entry.id)
             row(entry).id(entry.id)
-              .opacity(incoming.contains(entry.id) ? 0 : 1)
-              .offset(y: !reduceMotion && incoming.contains(entry.id) ? 8 : 0)
+              .opacity(hidden ? 0 : 1)
+              .offset(y: !reduceMotion && hidden ? 8 : 0)
+              .animation(reduceMotion ? .easeOut(duration: 0.15) : .timingCurve(0.22, 1, 0.36, 1, duration: 0.22).delay(Double(min(index, 7)) * TogetherMotion.shared.stagger(.navigation)), value: hidden)
               .background(GeometryReader { geometry in
                 Color.clear.preference(key: DiscussionListLayoutKey.self,
                   value: DiscussionListLayout(rows: [entry.id: geometry.frame(in: .named(space))]))

@@ -71,6 +71,12 @@ var (
 type canPoint struct{ X, Y int32 }
 type canRect struct{ L, T, R, B int32 }
 
+func absInt32(v int32) int32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
 func (r canRect) width() int32             { return r.R - r.L }
 func (r canRect) height() int32            { return r.B - r.T }
 func (r canRect) contains(p canPoint) bool { return p.X >= r.L && p.X < r.R && p.Y >= r.T && p.Y < r.B }
@@ -176,6 +182,10 @@ func canRegisterClass() bool {
 	return canClassAtom != 0
 }
 
+type canClippedTag struct {
+	id, text string
+	frame    canRect
+}
 type canActivity struct {
 	text           string
 	active         bool
@@ -216,6 +226,13 @@ type canvas struct {
 	dirty                 bool
 	viewChanged           bool
 	frames                uint64
+	clippedTags           []canClippedTag
+	tipWindow             uintptr
+	tipText               string
+	tipID                 string
+	tipHoverSince         time.Time
+	tipWarmUntil          time.Time
+	tipLeft, tipAbove     bool
 	// A synthetic QA host is allowed only by explicit setup in a test executable.
 	panel  uintptr
 	qaHost uintptr
@@ -419,10 +436,15 @@ func (c *canvas) hide() {
 		canHide(h)
 	}
 	canHide(c.preview)
+	canHide(c.tipWindow)
+	c.tipID = ""
 	c.clearPointer()
 }
 func (c *canvas) reset(hint string) {
 	c.hide()
+	canDrop(c.tipWindow)
+	c.tipWindow = 0
+	c.clippedTags = nil
 	for _, h := range c.activityWindows {
 		canDrop(h)
 	}
@@ -587,6 +609,7 @@ func (c *canvas) tick() {
 	canShow.Call(c.ink, 8)
 	c.layoutPins(p)
 	c.layoutActivities()
+	c.updateTagTooltip(p)
 	// Polling the host's client geometry detects window changes. Zooming/panning
 	// changes the coordinate mapping without changing HWND bounds; detect gestures.
 	if hostFront && c.rect.contains(p) && (canPressed(4) || canPressed(32)) {
@@ -846,18 +869,49 @@ func (c *canvas) layoutPins(p canPoint) {
 	if canNumber(comment, "replyCount") == 0 {
 		height = 144
 	}
-	// Grow from the same lower-left corner. Near an edge, shift the full card
-	// inside the calibrated canvas while keeping the pin visible at its anchor.
-	target := canInside(canRect{pin.L + 4, pin.B - 4 - height, pin.L + 4 + width, pin.B - 4}, room)
-	elapsed := now.Sub(c.hoverSince.Add(220*time.Millisecond)).Seconds() / 0.18
-
+	// Choose among 8 placements around the pin inside room while avoiding overlapping the pin.
+	canPlaceNear := func(source canRect, w, h int32, room canRect, gap int32) canRect {
+		w, h = min(w, room.width()), min(h, room.height())
+		anchored := canRect{source.L + 4, source.B - 4 - h, source.L + 4 + w, source.B - 4}
+		if anchored.L >= room.L && anchored.T >= room.T && anchored.R <= room.R && anchored.B <= room.B {
+			return anchored
+		}
+		candidates := []canPoint{
+			{source.L, source.T - h - gap},
+			{source.R - w, source.T - h - gap},
+			{source.L, source.B + gap},
+			{source.R - w, source.B + gap},
+			{source.R + gap, (source.T+source.B-h)/2},
+			{source.L - w - gap, (source.T+source.B-h)/2},
+			{source.R + gap, source.T - h - gap},
+			{source.L - w - gap, source.B + gap},
+		}
+		best := canInside(canRect{candidates[0].X, candidates[0].Y, candidates[0].X + w, candidates[0].Y + h}, room)
+		bestScore := int64(math.MaxInt64)
+		for _, pt := range candidates {
+			rect := canInside(canRect{pt.X, pt.Y, pt.X + w, pt.Y + h}, room)
+			ox := max(int32(0), min(rect.R, source.R)-max(rect.L, source.L))
+			oy := max(int32(0), min(rect.B, source.B)-max(rect.T, source.T))
+			overlap := int64(ox) * int64(oy)
+			shift := int64(absInt32(rect.L-pt.X) + absInt32(rect.T-pt.Y))
+			dist := int64(absInt32((rect.L+rect.R)/2-(source.L+source.R)/2) + absInt32((rect.T+rect.B)/2-(source.T+source.B)/2))
+			score := overlap*1000 + shift*8 + dist
+			if score < bestScore {
+				bestScore = score
+				best = rect
+			}
+		}
+		return best
+	}
+	target := canPlaceNear(pin, width, height, room, 8)
+	elapsed := now.Sub(c.hoverSince.Add(220*time.Millisecond)).Seconds() / 0.14
 	elapsed = math.Max(0, math.Min(1, elapsed))
-	ease := 1 - math.Pow(1-elapsed, 3)
+	ease := easeOutCubic(elapsed)
 	actual := target
-	actual.T += int32((1 - ease) * 8)
+	actual.T += int32(math.Round((1 - ease) * 4))
 	c.previewFrame = target
 	canFrame(c.preview, actual)
-	canLayered.Call(c.preview, canKeyColor, uintptr(255*ease), 3)
+	canLayered.Call(c.preview, canKeyColor, uintptr(math.Min(255, 255*math.Min(1, elapsed/0.72))), 3)
 	canInvalidate.Call(c.preview, 0, 0)
 }
 func canPeople(m map[string]any) []map[string]any {
@@ -978,6 +1032,11 @@ func (c *canvas) paint(hwnd, dc uintptr, item canWindow) {
 		c.paintActivity(dc, room, fmt.Sprint(item.comment))
 		return
 	}
+	if item.kind == "tooltip" {
+		canShape(dc, room, canRGB(45, 47, 48), 12, false)
+		canText(dc, c.tipText, canRect{room.L + 8, room.T + 4, room.R - 8, room.B - 4}, 11, canRGB(239, 240, 239), 0x10|0x2000)
+		return
+	}
 	var m map[string]any
 	for _, mark := range c.marks {
 		if int(canNumber(mark, "id")) == item.comment && canString(mark, "kind") == "comment" {
@@ -1032,6 +1091,7 @@ func (c *canvas) paint(hwnd, dc uintptr, item canWindow) {
 	}
 }
 func (c *canvas) paintInk(dc uintptr, room canRect) {
+	c.clippedTags = c.clippedTags[:0]
 	seen := map[canRect]int{}
 	for _, p := range c.peers {
 		if canString(p, "id") == c.me {
@@ -1096,7 +1156,15 @@ func (c *canvas) paintInk(dc uintptr, room canRect) {
 		canDelete.Call(wPen)
 		canDelete.Call(brush)
 		canDelete.Call(pen)
-		canTag(dc, canString(p, "name"), x+20, y+24, color, room)
+		name := canString(p, "name")
+		tagRect := canTag(dc, name, x+20, y+24, color, room)
+		if canMeasureWidth(dc, name, 11, 600)+16 > tagRect.width() {
+			c.clippedTags = append(c.clippedTags, canClippedTag{
+				id:    canString(p, "id") + "/name",
+				text:  name,
+				frame: canRect{c.rect.L + tagRect.L, c.rect.T + tagRect.T, c.rect.L + tagRect.R, c.rect.T + tagRect.B},
+			})
+		}
 	}
 	for _, m := range c.marks {
 		if canString(m, "kind") == "reaction" {
@@ -1162,6 +1230,9 @@ func (c *canvas) layoutActivities() {
 		x := c.rect.L + int32(canNumber(cursor, "x")*float64(c.rect.width())) + 20
 		y := c.rect.T + int32(canNumber(cursor, "y")*float64(c.rect.height())) + 48
 		r := canInside(canRect{x, y, x + width, y + height}, safe)
+		offsetY := int32(math.Round(-4 * (1 - alpha)))
+		r.T += offsetY
+		r.B += offsetY
 		canFrame(h, r)
 		canLayered.Call(h, canKeyColor, uintptr(alpha*255), 3)
 		canInvalidate.Call(h, 0, 0)
@@ -1184,6 +1255,78 @@ func (c *canvas) layoutActivities() {
 			}
 		}
 	}
+}
+
+// Follow-pointer tooltip for clipped canvas tags: 12px cursor clearance, flips
+// at safe-room edges with 24px hysteresis back, matching Mac Overlay.updateTagHelp.
+func (c *canvas) updateTagTooltip(p canPoint) {
+	now := c.feedbackTime()
+	var hit *canClippedTag
+	for i := len(c.clippedTags) - 1; i >= 0; i-- {
+		if c.clippedTags[i].frame.contains(p) {
+			hit = &c.clippedTags[i]
+			break
+		}
+	}
+	if hit == nil {
+		if c.tipID != "" {
+			c.tipWarmUntil = now.Add(400 * time.Millisecond)
+			c.tipID = ""
+		}
+		canHide(c.tipWindow)
+		return
+	}
+	if hit.id != c.tipID {
+		c.tipID = hit.id
+		c.tipHoverSince = now
+		c.tipLeft = false
+		c.tipAbove = false
+	}
+	if now.Sub(c.tipHoverSince) < 500*time.Millisecond && now.After(c.tipWarmUntil) {
+		return
+	}
+	room := c.safeRoom(p)
+	if !room.valid() || room.width() <= 40 || room.height() <= 20 {
+		canHide(c.tipWindow)
+		return
+	}
+	if c.tipWindow == 0 {
+		c.tipWindow = c.makeWindow("tooltip", 0, true)
+	}
+	if c.tipWindow == 0 {
+		return
+	}
+	c.tipText = hit.text
+	dc, _, _ := canGetDC.Call(c.tipWindow)
+	maxW := min(int32(350), room.width()-16)
+	tw := min(maxW, max(int32(32), canMeasureWidth(dc, hit.text, 11, 400)))
+	th := min(room.height()-8, max(int32(18), canMeasure(dc, hit.text, max(int32(16), tw), 11)))
+	canReleaseDC.Call(c.tipWindow, dc)
+	w, h := min(room.width(), tw+16), min(room.height(), th+8)
+	rightRoom := room.R - p.X - 12
+	if rightRoom < w {
+		c.tipLeft = true
+	} else if rightRoom >= w+24 {
+		c.tipLeft = false
+	}
+	bottomRoom := room.B - p.Y - 12
+	if bottomRoom < h {
+		c.tipAbove = true
+	} else if bottomRoom >= h+24 {
+		c.tipAbove = false
+	}
+	x := p.X + 12
+	if c.tipLeft {
+		x = p.X - w - 12
+	}
+	y := p.Y + 12
+	if c.tipAbove {
+		y = p.Y - h - 12
+	}
+	rect := canInside(canRect{x, y, x + w, y + h}, room)
+	canFrame(c.tipWindow, rect)
+	canLayered.Call(c.tipWindow, canKeyColor, 255, 3)
+	canInvalidate.Call(c.tipWindow, 0, 0)
 }
 
 var canSetHook = canUser.NewProc("SetWindowsHookExW")

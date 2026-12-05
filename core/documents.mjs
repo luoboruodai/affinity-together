@@ -44,26 +44,61 @@ async function transfer(endpoint,options,signal) {
   if (!response.ok) throw Error("房间文档传输失败，请检查网络或让房主重新建房");
   return response;
 }
-export async function uploadCopy(copy,endpoint,ownerKey,signal) {
-  const body = createReadStream(copy.file);
+function makeMeter(total, onProgress) {
+  let sent = 0, lastAt = 0;
+  const startedAt = Date.now();
+  return new Transform({
+    transform(chunk, encoding, done) {
+      sent += chunk.length;
+      if (onProgress) {
+        const now = Date.now();
+        if (sent >= total || now - lastAt >= 120) {
+          lastAt = now;
+          const elapsed = (now - startedAt) / 1000;
+          const eta = elapsed >= 1 && sent > 0 && sent < total ? Math.max(1, Math.round(((total - sent) * elapsed) / sent)) : null;
+          onProgress({ loaded: Math.min(sent, total), total, eta });
+        }
+      }
+      done(null, chunk);
+    }
+  });
+}
+export async function uploadCopy(copy,endpoint,ownerKey,signal,onProgress) {
+  const source = createReadStream(copy.file);
+  const meter = onProgress ? makeMeter(copy.document.size, onProgress) : null;
+  const body = meter ? source.pipe(meter) : source;
   try {
     await transfer(endpoint,{method:"PUT",duplex:"half",body,headers:{
       Authorization:"Bearer "+ownerKey,"Content-Type":"application/octet-stream","Content-Length":String(copy.document.size)
     }},signal);
-  } finally { body.destroy(); }
+  } finally {
+    source.destroy();
+    meter?.destroy();
+  }
 }
-export async function receiveCopy(host,endpoint,raw,signal,onOpen) {
+export async function receiveCopy(host,endpoint,raw,signal,onOpen,onProgress) {
   const info = documentInfo(raw), copy = await localCopy(host,info.name,"Room-");
   let opening = false;
   try {
     const res = await transfer(endpoint,{headers:{Authorization:"Bearer "+endpoint.key}},signal);
     if (!res.body) throw Error("房间文档为空");
     const hash = createHash("sha256");
-    let received = 0;
+    let received = 0, lastAt = 0;
+    const startedAt = Date.now();
     const verify = new Transform({transform(chunk,encoding,done) {
       received += chunk.length;
       if (received>info.size) return done(Error("房间文档大小不符"));
-      hash.update(chunk); done(null,chunk);
+      hash.update(chunk);
+      if (onProgress) {
+        const now = Date.now();
+        if (received >= info.size || now - lastAt >= 120) {
+          lastAt = now;
+          const elapsed = (now - startedAt) / 1000;
+          const eta = elapsed >= 1 && received > 0 && received < info.size ? Math.max(1, Math.round(((info.size - received) * elapsed) / received)) : null;
+          onProgress({ loaded: received, total: info.size, eta });
+        }
+      }
+      done(null,chunk);
     }});
     await pipeline(Readable.fromWeb(res.body),verify,createWriteStream(copy.file,{flags:"wx",mode:0o600}),{signal});
     if (received!==info.size || hash.digest("hex")!==info.sha256) throw Error("房间文档校验失败，请重新加入");

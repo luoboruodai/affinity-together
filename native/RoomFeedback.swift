@@ -31,9 +31,16 @@ struct RoomStatusButton: View {
         VStack(alignment: .leading, spacing: 8) {
           BoundedPopover(width: 224) { Text(issue).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
           if !model.pause.isEmpty {
-            Button(model.restoring ? (WaitStyle.full ? "正在检查文档与房间连接" : "正在检查") : "检查并恢复") { model.restoring = true; model.send(["op": "resume"]) }.disabled(model.restoring || model.roomClosed)
+            Button {
+              model.restoring = true; model.send(["op": "resume"])
+            } label: {
+              PendingGlyph(active: model.restoring) {
+                Text("检查并恢复").lineLimit(1)
+              }
+            }.disabled(model.restoring || model.roomClosed)
           }
         }.padding(12).frame(width: 248, alignment: .leading)
+          .modifier(PopoverEntrance(anchor: .topTrailing)).preferredColorScheme(.dark)
       }.onChange(of: issue) { _, text in if text.isEmpty { details = false } }
   }
 }
@@ -152,9 +159,10 @@ struct ReplyHistoryButton: View {
                 Divider()
               }
             }
-          }.frame(height: min(CGFloat(model.replyInbox.history.count) * 66, 260, max(44, room.height - 104)))
+          }.frame(height: min(CGFloat(model.replyInbox.history.count) * 66, 260, max(64, room.height - 176)))
         }
-      }.padding(12).frame(width: min(268, max(100, room.width - 32)), alignment: .leading).preferredColorScheme(.dark)
+      }.padding(12).frame(width: min(268, max(100, room.width - 32)), alignment: .leading)
+        .modifier(PopoverEntrance(anchor: .topTrailing)).preferredColorScheme(.dark)
     }
   }
 }
@@ -197,8 +205,8 @@ struct ReplyStack: View {
         .scaleEffect(spread || reduce ? 1 : 1 - 0.035 * CGFloat(index), anchor: .top)
         .allowsHitTesting(index == 0 || spread).accessibilityHidden(index > 0 && !spread)
         .transition(reduce ? .opacity : .asymmetric(
-          insertion: .offset(y: -motion.offset(.notice)).combined(with: .opacity).animation(.timingCurve(0.32, 0.72, 0, 1, duration: motion.duration(.notice))),
-          removal: .offset(x: 16).combined(with: .opacity).animation(.easeIn(duration: motion.duration(.notice, exiting: true)))))
+          insertion: .offset(y: -motion.offset(.notice)).combined(with: .scale(scale: motion.squash(.notice), anchor: .topTrailing)).combined(with: .opacity).animation(motion.animation(.notice, reduced: false)),
+          removal: .offset(x: 16).combined(with: .opacity).animation(motion.animation(.notice, reduced: false, exiting: true))))
       }
     }
     ViewThatFits(in: .vertical) {

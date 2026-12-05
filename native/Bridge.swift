@@ -44,6 +44,10 @@ final class Bridge: ObservableObject {
   @Published var busy = false
   private let relayURL = Bundle.main.object(forInfoDictionaryKey: "TogetherRoomService") as? String ?? ""
   @Published var stage = ""
+  @Published var transferLoaded = 0
+  @Published var transferTotal = 0
+  @Published var transferETA: Int?
+  @Published var stateLoaded = false
   @Published var leaving = false
   @Published var restoring = false
   @Published var syncStage = ""
@@ -51,6 +55,24 @@ final class Bridge: ObservableObject {
   private var baselinePending = true
   var pendingDraftKey: String? { outgoing?.key }
   func reactionPending(_ id: Int?) -> Bool { sendingReactions.values.contains { $0.target == id } }
+  @Published private var optimisticReactions: [Int: [String: Bool]] = [:]
+  func effectiveReactions(for entry: Entry) -> [Reaction] {
+    guard let pending = optimisticReactions[entry.id], !pending.isEmpty else { return entry.reactions }
+    var list = entry.reactions
+    for (emoji, wantedMine) in pending {
+      if let index = list.firstIndex(where: { $0.emoji == emoji }) {
+        let cur = list[index]
+        if cur.mine != wantedMine {
+          let nextCount = cur.count + (wantedMine ? 1 : -1)
+          if nextCount <= 0 { list.remove(at: index) }
+          else { list[index] = Reaction(emoji: emoji, count: nextCount, mine: wantedMine) }
+        }
+      } else if wantedMine {
+        list.append(Reaction(emoji: emoji, count: 1, mine: true))
+      }
+    }
+    return list
+  }
   @Published var ready = false
   @Published var title = ""
   @Published var status = ""
@@ -154,6 +176,12 @@ final class Bridge: ObservableObject {
     let request = previous ?? ReactionFailure(id: UUID().uuidString, target: id, emoji: emoji, message: "")
     failedReactions.removeAll { $0.id == request.id }
     sendingReactions[request.id] = request
+    if let id, let entry = entries.first(where: { $0.id == id }) {
+      let currentMine = effectiveReactions(for: entry).first(where: { $0.emoji == emoji })?.mine ?? false
+      var map = optimisticReactions[id] ?? [:]
+      map[emoji] = !currentMine
+      optimisticReactions[id] = map
+    }
     var msg: JSONObject = ["op": "say", "kind": "reaction", "text": emoji, "requestId": request.id]
     if let id { msg["target"] = id }
     error = ""
@@ -249,19 +277,35 @@ final class Bridge: ObservableObject {
       let op = v["operation"] as? String
       if op == "start" && busy && active {
         switch v["stage"] as? String {
+        case "resolvingInvite": stage = "正在查找房间"
+        case "sharingDocument": stage = (v["total"] as? Int ?? 0) > 0 ? "正在上传房间文档" : "正在准备共享文档"
+        case "downloadingDocument": stage = "正在下载房主文档"
+        case "openingDocument": stage = "正在打开协作文档"
         case "readingDocument": stage = "正在读取 Affinity 文档"
         case "creatingRoom": stage = "正在创建房间"
         case "joiningRoom": stage = "正在核对文档并加入房间"
         default: break
         }
+        if let total = v["total"] as? Int, total > 0 {
+          transferTotal = total
+          transferLoaded = v["loaded"] as? Int ?? 0
+          transferETA = v["eta"] as? Int
+        } else {
+          transferTotal = 0; transferLoaded = 0; transferETA = nil
+        }
+      } else if op == "start" && !active {
+        transferTotal = 0; transferLoaded = 0; transferETA = nil
       }
       if op == "sync" { syncStage = active ? (v["message"] as? String ?? "") : "" }
       if op == "resume" { restoring = active }
       if op == "leave" { leaving = active }
-    case "cancelled": busy = false; stage = ""
+    case "cancelled": busy = false; stage = ""; transferTotal = 0; transferLoaded = 0; transferETA = nil
     case "resumed": restoring = false
     case "joined":
       leaving = false; restoring = false
+      transferTotal = 0; transferLoaded = 0; transferETA = nil
+      stateLoaded = false
+      optimisticReactions = [:]
       replyInbox = RoomReplies()
       inviteError = ""
       roomClosed = false
@@ -284,6 +328,9 @@ final class Bridge: ObservableObject {
     case "left":
       ownsRoom = false
       roomClosed = false; syncStage = ""; restoring = false; leaving = false; stage = ""
+      transferTotal = 0; transferLoaded = 0; transferETA = nil
+      stateLoaded = false
+      optimisticReactions = [:]
       connected = false
       busy = false
       initialAlignment = false
@@ -316,7 +363,12 @@ final class Bridge: ObservableObject {
         NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested,
           userInfo: [.announcement: spoken, .priority: NSAccessibilityPriorityLevel.low.rawValue])
       }
-      if let id = v["requestId"] as? String { sendingReactions[id] = nil }
+      if let id = v["requestId"] as? String, let done = sendingReactions.removeValue(forKey: id) {
+        if let target = done.target {
+          optimisticReactions[target]?[done.emoji] = nil
+          if optimisticReactions[target]?.isEmpty == true { optimisticReactions[target] = nil }
+        }
+      }
       if let item = outgoing, item.id == v["requestId"] as? String {
         failedDraftIDs[item.key] = nil
         draftFailures[item.key] = nil
@@ -328,6 +380,10 @@ final class Bridge: ObservableObject {
     case "error":
       let message = v["message"] as? String ?? "发生错误"
       if let id = v["requestId"] as? String, var reaction = sendingReactions.removeValue(forKey: id) {
+        if let target = reaction.target {
+          optimisticReactions[target]?[reaction.emoji] = nil
+          if optimisticReactions[target]?.isEmpty == true { optimisticReactions[target] = nil }
+        }
         reaction.message = message
         failedReactions.append(reaction)
       } else if let item = outgoing, item.id == v["requestId"] as? String {
@@ -343,7 +399,9 @@ final class Bridge: ObservableObject {
       NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested,
         userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
       busy = false; restoring = false; leaving = false; stage = ""
+      transferTotal = 0; transferLoaded = 0; transferETA = nil
     case "state":
+      stateLoaded = true
       if let closed = v["roomClosed"] as? Bool, roomClosed != closed { roomClosed = closed }
       let raw = v["peers"] as? [JSONObject] ?? []
       let list = raw.map {
