@@ -144,7 +144,10 @@ func drawAvatar(dc uintptr, p map[string]any, x, y, side int32, ringColor uint32
 	if font == 0 {
 		font = panelFont
 	}
+	saved, _, _ := gdi.NewProc("SaveDC").Call(dc)
+	gdi.NewProc("IntersectClipRect").Call(dc, signed(r.L), signed(r.T), signed(r.R), signed(r.B))
 	label(dc, initial, &r, font, rgb(255, 255, 255), 0x25)
+	gdi.NewProc("RestoreDC").Call(dc, saved)
 }
 func drawScopeIcon(dc uintptr, cx, cy int32, color uint32) {
 	pen, _, _ := gdi.NewProc("CreatePen").Call(0, signed(max(int32(1), dpi(1))), uintptr(color))

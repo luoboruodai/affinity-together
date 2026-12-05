@@ -201,6 +201,16 @@ func TestWindowsPaletteAndAvatarsMatchMacDarkSpec(t *testing.T) {
 	}
 	old, _, _ := selectGDI.Call(dc, bmp)
 	defer func() { selectGDI.Call(dc, old); gdi.NewProc("DeleteObject").Call(bmp) }()
+	priorSmallBold := smallBoldFont
+	priorPanelBold := panelBoldFont
+	smallBoldFont = makeFont(12, 600)
+	panelBoldFont = makeFont(13, 600)
+	defer func() {
+		gdi.NewProc("DeleteObject").Call(smallBoldFont)
+		gdi.NewProc("DeleteObject").Call(panelBoldFont)
+		smallBoldFont = priorSmallBold
+		panelBoldFont = priorPanelBold
+	}()
 	fill(dc, uiRect{0, 0, 32, 32}, bg)
 	drawAvatar(dc, map[string]any{"name": "林青", "color": "#7862F4"}, 4, 4, 24, 0, 0)
 	px, _, _ := gdi.NewProc("GetPixel").Call(dc, 3, 16)
