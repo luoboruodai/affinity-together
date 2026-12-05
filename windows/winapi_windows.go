@@ -97,11 +97,12 @@ func brush(c uint32) uintptr {
 func fill(dc uintptr, r uiRect, c uint32) { fillRect.Call(dc, addr(&r), brush(c)) }
 func rounded(dc uintptr, r uiRect, c uint32, radius int32) {
 	old, _, _ := selectGDI.Call(dc, brush(c))
-	pen, _, _ := gdi.NewProc("GetStockObject").Call(8)
+	pen, _, _ := gdi.NewProc("CreatePen").Call(0, 1, uintptr(c))
 	op, _, _ := selectGDI.Call(dc, pen)
 	gdi.NewProc("RoundRect").Call(dc, signed(r.L), signed(r.T), signed(r.R), signed(r.B), signed(radius*2), signed(radius*2))
 	selectGDI.Call(dc, op)
 	selectGDI.Call(dc, old)
+	gdi.NewProc("DeleteObject").Call(pen)
 }
 func roundedBorder(dc uintptr, r uiRect, fillColor, borderColor uint32, radius, borderWidth int32) {
 	old, _, _ := selectGDI.Call(dc, brush(fillColor))
@@ -114,19 +115,21 @@ func roundedBorder(dc uintptr, r uiRect, fillColor, borderColor uint32, radius, 
 }
 func drawCircle(dc uintptr, x, y, side int32, fillColor, ringColor uint32, ringWidth int32) {
 	if ringWidth > 0 {
-		pen, _, _ := gdi.NewProc("GetStockObject").Call(8)
+		pen, _, _ := gdi.NewProc("CreatePen").Call(0, 1, uintptr(ringColor))
 		op, _, _ := selectGDI.Call(dc, pen)
 		ob, _, _ := selectGDI.Call(dc, brush(ringColor))
 		gdi.NewProc("Ellipse").Call(dc, signed(x-ringWidth), signed(y-ringWidth), signed(x+side+ringWidth), signed(y+side+ringWidth))
 		selectGDI.Call(dc, ob)
 		selectGDI.Call(dc, op)
+		gdi.NewProc("DeleteObject").Call(pen)
 	}
-	pen, _, _ := gdi.NewProc("GetStockObject").Call(8)
+	pen, _, _ := gdi.NewProc("CreatePen").Call(0, 1, uintptr(fillColor))
 	op, _, _ := selectGDI.Call(dc, pen)
 	ob, _, _ := selectGDI.Call(dc, brush(fillColor))
 	gdi.NewProc("Ellipse").Call(dc, signed(x), signed(y), signed(x+side), signed(y+side))
 	selectGDI.Call(dc, ob)
 	selectGDI.Call(dc, op)
+	gdi.NewProc("DeleteObject").Call(pen)
 }
 func drawAvatar(dc uintptr, p map[string]any, x, y, side int32, ringColor uint32, ringWidth int32) {
 	color := uint32(canColor(canString(p, "color")))

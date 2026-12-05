@@ -221,4 +221,9 @@ func TestWindowsPaletteAndAvatarsMatchMacDarkSpec(t *testing.T) {
 	if uint32(inner) == rgb(255, 255, 255) || uint32(inner) == bg {
 		t.Fatalf("panel avatar did not fill member color: %x", inner)
 	}
+	rounded(dc, uiRect{2, 2, 30, 30}, fieldBg, 8)
+	edge, _, _ := gdi.NewProc("GetPixel").Call(dc, 16, 2)
+	if uint32(edge) != fieldBg {
+		t.Fatalf("rounded rect drew unexpected border pixel: %x (want %x)", edge, fieldBg)
+	}
 }
