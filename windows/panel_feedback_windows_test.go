@@ -60,7 +60,10 @@ func TestNativePanelParityControlsAndDiscussionReadState(t *testing.T) {
 	wc.Size = uint32(unsafe.Sizeof(wc))
 	ui32.NewProc("RegisterClassExW").Call(addr(&wc))
 	panelFont = makeFont(13, 400)
+	panelBoldFont = makeFont(13, 600)
 	smallFont = makeFont(11, 400)
+	smallBoldFont = makeFont(12, 600)
+	microFont = makeFont(10, 400)
 	headingFont = makeFont(25, 600)
 	titleFont = makeFont(15, 600)
 	h, _, _ := createWnd.Call(0, addr(name), addr(ptr("Together panel regression")), 0x02cf0000, 0, 0, 400, 640, 0, 0, appInstance, 0)
@@ -133,8 +136,15 @@ func TestMessageBylineKeepsAvatarNameAndClockIndependent(t *testing.T) {
 	dc, _, _ := gdi.NewProc("CreateCompatibleDC").Call(0)
 	defer gdi.NewProc("DeleteDC").Call(dc)
 	priorFont := smallFont
+	priorBold := smallBoldFont
 	smallFont = makeFont(11, 400)
-	defer func() { gdi.NewProc("DeleteObject").Call(smallFont); smallFont = priorFont }()
+	smallBoldFont = makeFont(12, 600)
+	defer func() {
+		gdi.NewProc("DeleteObject").Call(smallFont)
+		gdi.NewProc("DeleteObject").Call(smallBoldFont)
+		smallFont = priorFont
+		smallBoldFont = priorBold
+	}()
 	truncated := false
 	for _, width := range []int32{278, 318, 392} {
 		for _, mine := range []bool{false, true} {
@@ -147,7 +157,7 @@ func TestMessageBylineKeepsAvatarNameAndClockIndependent(t *testing.T) {
 				if got.clock.R-got.clock.L < captionWidth(dc, "15:04") {
 					t.Fatalf("clock was clipped: %#v", got)
 				}
-				if len(name) < 20 && got.name.R-got.name.L < captionWidth(dc, name) {
+				if len(name) < 20 && got.name.R-got.name.L < captionWidthWithFont(dc, name, smallBoldFont) {
 					t.Fatalf("normal name lost its prefix: %q %#v", name, got)
 				}
 				expectedRight := row.R - dpi(8)
@@ -157,7 +167,7 @@ func TestMessageBylineKeepsAvatarNameAndClockIndependent(t *testing.T) {
 				if !mine && got.clock.R > expectedRight-dpi(24) {
 					t.Fatalf("remote metadata overlaps message action: %#v", got)
 				}
-				if len(name) > 20 && got.name.R-got.name.L < captionWidth(dc, name) {
+				if len(name) > 20 && got.name.R-got.name.L < captionWidthWithFont(dc, name, smallBoldFont) {
 					truncated = true
 				}
 			}
@@ -165,5 +175,40 @@ func TestMessageBylineKeepsAvatarNameAndClockIndependent(t *testing.T) {
 	}
 	if !truncated {
 		t.Fatal("long-name fixture did not exercise the ellipsis boundary")
+	}
+}
+
+func TestWindowsPaletteAndAvatarsMatchMacDarkSpec(t *testing.T) {
+	if bg != rgb(29, 31, 33) || fieldBg != rgb(44, 47, 49) || inputBg != rgb(36, 41, 43) || accent != rgb(133, 212, 186) {
+		t.Fatal("panel palette diverges from Mac PanelPalette")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	dc, _, _ := gdi.NewProc("CreateCompatibleDC").Call(0)
+	defer gdi.NewProc("DeleteDC").Call(dc)
+	header := struct {
+		Size                   uint32
+		Width, Height          int32
+		Planes, BitCount       uint16
+		Compression, SizeImage uint32
+		XPels, YPels           int32
+		Colors, Important      uint32
+	}{Size: 40, Width: 32, Height: 32, Planes: 1, BitCount: 32}
+	var bits unsafe.Pointer
+	bmp, _, _ := gdi.NewProc("CreateDIBSection").Call(dc, addr(&header), 0, addr(&bits), 0, 0)
+	if bmp == 0 {
+		t.Fatal("DIB unavailable")
+	}
+	old, _, _ := selectGDI.Call(dc, bmp)
+	defer func() { selectGDI.Call(dc, old); gdi.NewProc("DeleteObject").Call(bmp) }()
+	fill(dc, uiRect{0, 0, 32, 32}, bg)
+	drawAvatar(dc, map[string]any{"name": "林青", "color": "#7862F4"}, 4, 4, 24, 0, 0)
+	px, _, _ := gdi.NewProc("GetPixel").Call(dc, 3, 16)
+	if uint32(px) != bg {
+		t.Fatalf("panel avatar drew unexpected outer ring pixel: %x (want bg %x)", px, bg)
+	}
+	inner, _, _ := gdi.NewProc("GetPixel").Call(dc, 6, 16)
+	if uint32(inner) == rgb(255, 255, 255) || uint32(inner) == bg {
+		t.Fatalf("panel avatar did not fill member color: %x", inner)
 	}
 }

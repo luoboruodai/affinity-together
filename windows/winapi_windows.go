@@ -3,6 +3,7 @@ package main
 
 import (
 	"math"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -17,7 +18,7 @@ var drawTextW = ui32.NewProc("DrawTextW")
 var selectGDI = gdi.NewProc("SelectObject")
 var fillRect = ui32.NewProc("FillRect")
 var brushes = map[uint32]uintptr{}
-var panelFont, smallFont, headingFont, titleFont uintptr
+var panelFont, panelBoldFont, smallFont, smallBoldFont, microFont, headingFont, titleFont uintptr
 var appInstance uintptr
 var unitScale int32 = 96
 
@@ -59,6 +60,11 @@ func rgb(r, g, b uint32) uint32 { return r | g<<8 | b<<16 }
 var bg = rgb(29, 31, 33)
 var fieldBg = rgb(44, 47, 49)
 var inputBg = rgb(36, 41, 43)
+var fieldEdge = rgb(40, 40, 42)
+var dividerBg = rgb(52, 55, 57)
+var cardBorder = rgb(70, 73, 76)
+var chipBg = rgb(51, 53, 55)
+var chipMineBg = rgb(42, 54, 52)
 var ink = rgb(239, 240, 239)
 var muted = rgb(176, 181, 181)
 var accent = rgb(133, 212, 186)
@@ -96,6 +102,116 @@ func rounded(dc uintptr, r uiRect, c uint32, radius int32) {
 	gdi.NewProc("RoundRect").Call(dc, signed(r.L), signed(r.T), signed(r.R), signed(r.B), signed(radius*2), signed(radius*2))
 	selectGDI.Call(dc, op)
 	selectGDI.Call(dc, old)
+}
+func roundedBorder(dc uintptr, r uiRect, fillColor, borderColor uint32, radius, borderWidth int32) {
+	old, _, _ := selectGDI.Call(dc, brush(fillColor))
+	pen, _, _ := gdi.NewProc("CreatePen").Call(0, signed(max(int32(1), borderWidth)), uintptr(borderColor))
+	op, _, _ := selectGDI.Call(dc, pen)
+	gdi.NewProc("RoundRect").Call(dc, signed(r.L), signed(r.T), signed(r.R), signed(r.B), signed(radius*2), signed(radius*2))
+	selectGDI.Call(dc, op)
+	selectGDI.Call(dc, old)
+	gdi.NewProc("DeleteObject").Call(pen)
+}
+func drawCircle(dc uintptr, x, y, side int32, fillColor, ringColor uint32, ringWidth int32) {
+	if ringWidth > 0 {
+		pen, _, _ := gdi.NewProc("GetStockObject").Call(8)
+		op, _, _ := selectGDI.Call(dc, pen)
+		ob, _, _ := selectGDI.Call(dc, brush(ringColor))
+		gdi.NewProc("Ellipse").Call(dc, signed(x-ringWidth), signed(y-ringWidth), signed(x+side+ringWidth), signed(y+side+ringWidth))
+		selectGDI.Call(dc, ob)
+		selectGDI.Call(dc, op)
+	}
+	pen, _, _ := gdi.NewProc("GetStockObject").Call(8)
+	op, _, _ := selectGDI.Call(dc, pen)
+	ob, _, _ := selectGDI.Call(dc, brush(fillColor))
+	gdi.NewProc("Ellipse").Call(dc, signed(x), signed(y), signed(x+side), signed(y+side))
+	selectGDI.Call(dc, ob)
+	selectGDI.Call(dc, op)
+}
+func drawAvatar(dc uintptr, p map[string]any, x, y, side int32, ringColor uint32, ringWidth int32) {
+	color := uint32(canColor(canString(p, "color")))
+	drawCircle(dc, x, y, side, color, ringColor, ringWidth)
+	name := []rune(canString(p, "name"))
+	initial := "?"
+	if len(name) > 0 {
+		initial = strings.ToUpper(string(name[0]))
+	}
+	r := uiRect{x, y, x + side, y + side}
+	font := smallBoldFont
+	if side >= dpi(24) {
+		font = panelBoldFont
+	}
+	if font == 0 {
+		font = panelFont
+	}
+	label(dc, initial, &r, font, rgb(255, 255, 255), 0x25)
+}
+func drawScopeIcon(dc uintptr, cx, cy int32, color uint32) {
+	pen, _, _ := gdi.NewProc("CreatePen").Call(0, signed(max(int32(1), dpi(1))), uintptr(color))
+	op, _, _ := selectGDI.Call(dc, pen)
+	hollow, _, _ := gdi.NewProc("GetStockObject").Call(5)
+	ob, _, _ := selectGDI.Call(dc, hollow)
+	rad := dpi(5)
+	gdi.NewProc("Ellipse").Call(dc, signed(cx-rad), signed(cy-rad), signed(cx+rad+1), signed(cy+rad+1))
+	gdi.NewProc("MoveToEx").Call(dc, signed(cx), signed(cy-rad-dpi(2)), 0)
+	gdi.NewProc("LineTo").Call(dc, signed(cx), signed(cy-rad+dpi(2)))
+	gdi.NewProc("MoveToEx").Call(dc, signed(cx), signed(cy+rad-dpi(1)), 0)
+	gdi.NewProc("LineTo").Call(dc, signed(cx), signed(cy+rad+dpi(3)))
+	gdi.NewProc("MoveToEx").Call(dc, signed(cx-rad-dpi(2)), signed(cy), 0)
+	gdi.NewProc("LineTo").Call(dc, signed(cx-rad+dpi(2)), signed(cy))
+	gdi.NewProc("MoveToEx").Call(dc, signed(cx+rad-dpi(1)), signed(cy), 0)
+	gdi.NewProc("LineTo").Call(dc, signed(cx+rad+dpi(3)), signed(cy))
+	selectGDI.Call(dc, ob)
+	selectGDI.Call(dc, op)
+	gdi.NewProc("DeleteObject").Call(pen)
+}
+func drawLayersIcon(dc uintptr, cx, cy int32, color uint32) {
+	pen, _, _ := gdi.NewProc("CreatePen").Call(0, signed(max(int32(1), dpi(1))), uintptr(color))
+	op, _, _ := selectGDI.Call(dc, pen)
+	w, h := dpi(6), dpi(3)
+	// Top diamond
+	gdi.NewProc("MoveToEx").Call(dc, signed(cx), signed(cy-h-dpi(2)), 0)
+	gdi.NewProc("LineTo").Call(dc, signed(cx+w), signed(cy-dpi(2)))
+	gdi.NewProc("LineTo").Call(dc, signed(cx), signed(cy+h-dpi(2)))
+	gdi.NewProc("LineTo").Call(dc, signed(cx-w), signed(cy-dpi(2)))
+	gdi.NewProc("LineTo").Call(dc, signed(cx), signed(cy-h-dpi(2)))
+	// Lower chevron
+	gdi.NewProc("MoveToEx").Call(dc, signed(cx-w), signed(cy+dpi(2)), 0)
+	gdi.NewProc("LineTo").Call(dc, signed(cx), signed(cy+h+dpi(2)))
+	gdi.NewProc("LineTo").Call(dc, signed(cx+w), signed(cy+dpi(2)))
+	selectGDI.Call(dc, op)
+	gdi.NewProc("DeleteObject").Call(pen)
+}
+func drawSmileIcon(dc uintptr, cx, cy int32, color uint32) {
+	pen, _, _ := gdi.NewProc("CreatePen").Call(0, signed(max(int32(1), dpi(1))), uintptr(color))
+	op, _, _ := selectGDI.Call(dc, pen)
+	hollow, _, _ := gdi.NewProc("GetStockObject").Call(5)
+	ob, _, _ := selectGDI.Call(dc, hollow)
+	rad := dpi(6)
+	gdi.NewProc("Ellipse").Call(dc, signed(cx-rad), signed(cy-rad), signed(cx+rad+1), signed(cy+rad+1))
+	// Eyes
+	fill(dc, uiRect{cx - dpi(3), cy - dpi(2), cx - dpi(1), cy}, color)
+	fill(dc, uiRect{cx + dpi(2), cy - dpi(2), cx + dpi(4), cy}, color)
+	// Smile arc
+	gdi.NewProc("Arc").Call(dc, signed(cx-dpi(3)), signed(cy-dpi(2)), signed(cx+dpi(4)), signed(cy+dpi(4)),
+		signed(cx-dpi(3)), signed(cy+dpi(1)), signed(cx+dpi(3)), signed(cy+dpi(1)))
+	selectGDI.Call(dc, ob)
+	selectGDI.Call(dc, op)
+	gdi.NewProc("DeleteObject").Call(pen)
+}
+func drawWarnIcon(dc uintptr, cx, cy int32, color uint32) {
+	pen, _, _ := gdi.NewProc("CreatePen").Call(0, signed(max(int32(1), dpi(1))), uintptr(color))
+	op, _, _ := selectGDI.Call(dc, pen)
+	hollow, _, _ := gdi.NewProc("GetStockObject").Call(5)
+	ob, _, _ := selectGDI.Call(dc, hollow)
+	rad := dpi(5)
+	gdi.NewProc("Ellipse").Call(dc, signed(cx-rad), signed(cy-rad), signed(cx+rad+1), signed(cy+rad+1))
+	gdi.NewProc("MoveToEx").Call(dc, signed(cx), signed(cy-dpi(3)), 0)
+	gdi.NewProc("LineTo").Call(dc, signed(cx), signed(cy+dpi(1)))
+	fill(dc, uiRect{cx, cy + dpi(2), cx + dpi(1), cy + dpi(3)}, color)
+	selectGDI.Call(dc, ob)
+	selectGDI.Call(dc, op)
+	gdi.NewProc("DeleteObject").Call(pen)
 }
 func label(dc uintptr, text string, r *uiRect, font uintptr, color uint32, flags uint32) int32 {
 	old, _, _ := selectGDI.Call(dc, font)
