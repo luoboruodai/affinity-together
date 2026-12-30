@@ -50,13 +50,14 @@ export class Session {
   async start({ mode, name, token, address, port, transport = "direct", relayURL: configuredRelay }) {
     if (!["create", "join"].includes(mode)) throw Error("房间操作无效");
     const signal = this.abort.signal, fileRoom = mode === "create" && transport === "relay" && typeof this.host.exportDocument === "function";
-    let opened, received;
+    let opened, received, remoteDocName = "";
     if (mode === "create" && transport === "relay" || mode === "join" && isRoomCode(token))
       this.relayURL = relayURL(configuredRelay);
     if (mode === "join" && isRoomCode(token)) {
       this.progress("start","resolvingInvite","正在查找房间…");
       const room = await call(this.relayURL,{op:"resolve",code:token},undefined,{signal,timeout:15000});
       this.endpoint = decodeInvite(room.token);
+      if (room.document && typeof room.document.name === "string") remoteDocName = room.document.name;
       if (this.endpoint.relayURL !== this.relayURL) throw Error("房间服务返回了不同的文档地址");
       this.progress("start","downloadingDocument","正在接收房主的文档…");
       received = true;
@@ -74,6 +75,8 @@ export class Session {
     if (!fileRoom && !received && snap.preview) this.local.art = signature(snap.preview);
     this.doc = snap.documentId;
     this.title = snap.title;
+    const remoteTitle = remoteDocName.replace(/\.afpackage$/i, "").trim();
+    if (remoteTitle) this.title = remoteTitle;
     this.spread = snap.spreadIndex ?? 0;
     if (mode === "create") {
       this.progress("start", "creatingRoom", transport === "relay" ? "正在建立 HTTPS 公网房间…" : "正在建立局域网房间…");

@@ -18,6 +18,14 @@ export function asciiFilename(title) {
   if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(-|$)/i.test(base)) base = "Together-" + base;
   return base + ".afpackage";
 }
+// Human-readable display name (Chinese kept) carried in metadata; never used as
+// the on-disk filename on Windows where non-ASCII names fail Document.load.
+export function displayName(title) {
+  let name = String(title || "Together").normalize("NFC").replace(/\.[a-z0-9]{1,12}$/i,"")
+    .replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g,"_").replace(/^[. ]+|[. ]+$/g,"").slice(0,90);
+  if (!name || /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i.test(name)) name = "Together-" + name;
+  return name + ".afpackage";
+}
 async function localCopy(host,title,prefix) {
   const desktop = host.documentDirectory ? await host.documentDirectory() : os.tmpdir();
   if (typeof desktop !== "string" || !path.isAbsolute(desktop)) throw Error("无法定位 Affinity 的协作文档目录");
@@ -37,7 +45,7 @@ export async function exportCopy(host,snap,signal) {
     if (!size || size>maxDocumentBytes) throw Error("协作文档须在 64 MiB 以内");
     const hash = createHash("sha256");
     for await (const block of createReadStream(copy.file,{signal})) hash.update(block);
-    return {...copy,document:documentInfo({size,spread:snap.spreadIndex,sha256:hash.digest("hex"),name:path.basename(copy.file)})};
+    return {...copy,document:documentInfo({size,spread:snap.spreadIndex,sha256:hash.digest("hex"),name:displayName(snap.title)})};
   } catch(error) {
     await copy.remove();
     if (/PERMISSION_DENIED|NOT_ALLOWED/.test(error.message)) throw Error("请在 Affinity 设置中允许脚本访问桌面文件，然后重试");
