@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Session } from "../core/client.mjs";
 import { call } from "../core/room.mjs";
@@ -89,7 +88,7 @@ test("brief host step network timeouts do not permanently pause layer sync", asy
 
 test("main.mjs stays alive on idle input and exits 0 on stdin close", async (t) => {
   const { createInterface } = await import("node:readline");
-  const nodeBin = "/Users/user/Applications/Affinity Together Hotbox.app/Contents/Helpers/node";
+  const nodeBin = process.execPath;
   const proc = spawn(nodeBin, ["core/main.mjs"], {
     cwd: fileURLToPath(new URL("..", import.meta.url)),
     stdio: ["pipe", "pipe", "pipe"],
