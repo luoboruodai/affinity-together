@@ -10,6 +10,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 type coreBridge struct {
@@ -38,6 +39,74 @@ func (b *coreBridge) drain() []map[string]any {
 	b.queue = nil
 	return q
 }
+var (
+	advapi32            = syscall.NewLazyDLL("advapi32.dll")
+	procRegOpenKeyExW   = advapi32.NewProc("RegOpenKeyExW")
+	procRegQueryValueEx = advapi32.NewProc("RegQueryValueExW")
+	procRegCloseKey     = advapi32.NewProc("RegCloseKey")
+)
+
+const (
+	hkeyCurrentUser = 0x80000001
+	keyRead         = 0x20019
+)
+
+func regQueryRaw(root uintptr, subkey, name string) ([]byte, uint32, bool) {
+	subKeyPtr, err := syscall.UTF16PtrFromString(subkey)
+	if err != nil {
+		return nil, 0, false
+	}
+	var keyHandle uintptr
+	r, _, _ := procRegOpenKeyExW.Call(root, uintptr(unsafe.Pointer(subKeyPtr)), 0, keyRead, uintptr(unsafe.Pointer(&keyHandle)))
+	if r != 0 {
+		return nil, 0, false
+	}
+	defer procRegCloseKey.Call(keyHandle)
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, 0, false
+	}
+	var dataType uint32
+	size := uint32(1024)
+	buf := make([]byte, size)
+	r, _, _ = procRegQueryValueEx.Call(keyHandle, uintptr(unsafe.Pointer(namePtr)), 0, uintptr(unsafe.Pointer(&dataType)), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
+	if r == 234 && size > 1024 && size <= 65536 { // ERROR_MORE_DATA
+		buf = make([]byte, size)
+		r, _, _ = procRegQueryValueEx.Call(keyHandle, uintptr(unsafe.Pointer(namePtr)), 0, uintptr(unsafe.Pointer(&dataType)), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
+	}
+	if r != 0 || size == 0 || size > uint32(len(buf)) {
+		return nil, 0, false
+	}
+	return buf[:size], dataType, true
+}
+
+func regReadString(root uintptr, subkey, name string) string {
+	b, dt, ok := regQueryRaw(root, subkey, name)
+	if !ok || dt != 1 || len(b) < 2 { // REG_SZ only
+		return ""
+	}
+	n := len(b) / 2
+	u16 := unsafe.Slice((*uint16)(unsafe.Pointer(&b[0])), n)
+	return syscall.UTF16ToString(u16)
+}
+
+func regReadDWORD(root uintptr, subkey, name string) uint32 {
+	b, dt, ok := regQueryRaw(root, subkey, name)
+	if !ok || dt != 4 || len(b) < 4 { // REG_DWORD
+		return 0
+	}
+	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
+}
+
+// readSystemProxy reads Windows IE/WinINet per-user proxy settings (HKCU Internet Settings).
+func readSystemProxy() proxySettings {
+	const sub = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+	enabled := regReadDWORD(hkeyCurrentUser, sub, "ProxyEnable") == 1
+	server := regReadString(hkeyCurrentUser, sub, "ProxyServer")
+	overrides := regReadString(hkeyCurrentUser, sub, "ProxyOverride")
+	return proxySettings{enabled: enabled, server: server, overrides: overrides}
+}
+
 func (b *coreBridge) start() error {
 	file, e := os.Executable()
 	if e != nil {
@@ -47,6 +116,7 @@ func (b *coreBridge) start() error {
 	b.cmd = exec.Command(filepath.Join(dir, "runtime", "node.exe"), filepath.Join(dir, "resources", "core", "main.mjs"))
 	b.cmd.Dir = filepath.Join(dir, "resources")
 	b.cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	b.cmd.Env = buildProxyEnv(os.Environ(), readSystemProxy())
 	b.input, e = b.cmd.StdinPipe()
 	if e != nil {
 		return e

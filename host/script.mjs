@@ -128,6 +128,10 @@ function run(request) {
     console.log(marker + JSON.stringify({ ok: false, code: error.code || 'HOST_ERROR', error: String(error.message || error) }));
   }
 }
+// Keep the generated script 100% ASCII so narrow-character bridges on Windows
+// (for example ANSI codepage 936) cannot mangle Chinese paths or error strings.
+// JS string escapes (\uXXXX) decode back to the exact original string inside Affinity.
 export function scriptFor(request) {
-  return `(${run.toString()})(${JSON.stringify(request)});`;
+  return `(${run.toString()})(${JSON.stringify(request)});`
+    .replace(/[^\x20-\x7e\r\n\t]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
 }

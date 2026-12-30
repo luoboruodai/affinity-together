@@ -7,19 +7,25 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { documentInfo, maxDocumentBytes } from "./document-protocol.mjs";
 
-function filename(title) {
-  let name = String(title || "Together").normalize("NFC").replace(/\.[a-z0-9]{1,12}$/i,"")
-    .replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g,"_").replace(/^[. ]+|[. ]+$/g,"").slice(0,90);
-  if (!name || /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i.test(name)) name = "Together-" + name;
-  return name + ".afpackage";
+// On-disk package names stay pure ASCII regardless of document title language,
+// avoiding Unicode normalization (NFC/NFD) and narrow-path encoding mismatches.
+export function asciiFilename(title) {
+  const stem = String(title || "Together").normalize("NFC").replace(/\.[a-z0-9]{1,12}$/i,"");
+  const ascii = stem.replace(/[^A-Za-z0-9._ -]+/g, "-").replace(/^[. -]+|[. -]+$/g, "")
+    .replace(/ {2,}/g, " ").slice(0, 48).replace(/[. ]+$/g, "");
+  const hash = createHash("sha256").update(stem).digest("hex").slice(0, 8);
+  let base = ascii ? `${ascii}-${hash}` : `doc-${hash}`;
+  if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(-|$)/i.test(base)) base = "Together-" + base;
+  return base + ".afpackage";
 }
 async function localCopy(host,title,prefix) {
   const desktop = host.documentDirectory ? await host.documentDirectory() : os.tmpdir();
   if (typeof desktop !== "string" || !path.isAbsolute(desktop)) throw Error("无法定位 Affinity 的协作文档目录");
-  const base = path.join(desktop,"Affinity Together");
+  const folder = (process.env.TOGETHER_COPY_FOLDER || "").trim();
+  const base = path.join(desktop, folder && !/[\\/]/.test(folder) ? folder : "Affinity Together");
   await mkdir(base,{recursive:true,mode:0o700});
   const dir = await mkdtemp(path.join(base,prefix));
-  return {dir,file:path.join(dir,filename(title)), remove:() => rm(dir,{recursive:true,force:true})};
+  return {dir,file:path.join(dir,asciiFilename(title)), remove:() => rm(dir,{recursive:true,force:true})};
 }
 export async function exportCopy(host,snap,signal) {
   const copy = await localCopy(host,snap.title,"Share-");
@@ -109,6 +115,8 @@ export async function receiveCopy(host,endpoint,raw,signal,onOpen,onProgress) {
   } catch(error) {
     // Once Affinity may have opened the file, preserve its on-disk backing.
     if (!opening) await copy.remove();
+    if (/PERMISSION_DENIED|NOT_ALLOWED/.test(error.message) || error.code === 'PERMISSION_DENIED' || error.code === 'NOT_ALLOWED')
+      throw Object.assign(Error("请在 Affinity 设置中允许脚本访问桌面文件，然后重试"), { code: "PERMISSION_DENIED" });
     throw error;
   }
 }

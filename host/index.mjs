@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import nodePath from 'node:path';
 import { open } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { scriptFor } from './script.mjs';
@@ -9,6 +10,12 @@ export const supportedKeys = Object.freeze(['name', 'visible', 'x', 'y']);
 const expectedKeys = new Set([...supportedKeys, 'width', 'height', 'locked', 'type']);
 const has = (object, key) => Object.hasOwn(object, key);
 function error(code, message) { return Object.assign(Error(message), { code }); }
+function normalizeLocalPath(value) {
+  const raw = String(value || '');
+  return process.platform === 'win32'
+    ? nodePath.win32.normalize(raw.replace(/\//g, '\\'))
+    : nodePath.normalize(raw);
+}
 function record(value) {
   return value && typeof value === 'object' && !Array.isArray(value) &&
     [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -127,20 +134,41 @@ export function createHost({ url, requestTimeout = 15000 } = {}) {
     exportDocument(path, documentId) {
       return enqueue(async () => {
         if (!binding || binding.raw.documentId !== documentId) throw error('DOCUMENT_CHANGED', '请重新选择建房文档');
-        return execute({action:'exportDocument', path, documentId, guard:binding.raw.guard});
+        return execute({action:'exportDocument', path: normalizeLocalPath(path), documentId, guard:binding.raw.guard});
       });
     },
     openDocument(path, spread = 0) {
       return enqueue(async () => {
-        const file = await open(path,'r');
+        const target = normalizeLocalPath(path);
+        const file = await open(target,'r');
+        let size = 0;
         try {
           const header = Buffer.alloc(4);
           const {bytesRead} = await file.read(header,0,4,0);
+          size = (await file.stat()).size;
           if (bytesRead !== 4 || header.toString('hex') !== '00ff4b41')
             throw error('INVALID_DOCUMENT', '收到的文件不是 Affinity 原生文档');
         } finally { await file.close(); }
         await connect();
-        return execute({action:'openDocument',path,spread});
+        // Windows Defender / OneDrive / narrow-path bridges can briefly report
+        // NO_SUCH_FILE_OR_DIRECTORY for a file Node already verified on disk.
+        const maxAttempts = 6, delayMs = 200;
+        for (let attempt = 1; ; attempt++) {
+          try {
+            return await execute({action:'openDocument', path: target, spread});
+          } catch (err) {
+            const missing = err.code === 'NO_SUCH_FILE_OR_DIRECTORY' ||
+              /NO_SUCH_FILE_OR_DIRECTORY/.test(String(err.message || ''));
+            if (!missing || attempt >= maxAttempts) {
+              if (missing) {
+                throw error('OPEN_DOCUMENT_NOT_FOUND',
+                  `文档已下载并通过校验，但 Affinity 无法打开它（NO_SUCH_FILE_OR_DIRECTORY，已重试 ${maxAttempts} 次）。大小 ${size} B，路径：${target}。请检查 Affinity 设置中的「桌面文件访问」权限，或确认该路径未被 OneDrive/安全软件占用。`);
+              }
+              throw err;
+            }
+            await new Promise(resolve => setTimeout(resolve, delayMs));
+          }
+        }
       });
     },
     snapshot(options = {}) {

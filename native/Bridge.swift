@@ -231,6 +231,13 @@ final class Bridge: ObservableObject {
     p.executableURL = URL(fileURLWithPath: bin)
     p.arguments = [resource.appendingPathComponent("core/main.mjs").path]
     p.currentDirectoryURL = resource
+    if let folder = Bundle.main.object(forInfoDictionaryKey: "TogetherCopyFolder") as? String,
+      !folder.isEmpty
+    {
+      var childEnv = env
+      childEnv["TOGETHER_COPY_FOLDER"] = folder
+      p.environment = childEnv
+    }
     p.standardOutput = out
     p.standardInput = stdin
     input = stdin.fileHandleForWriting

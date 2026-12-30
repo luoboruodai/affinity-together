@@ -141,9 +141,21 @@ export async function call(origin, data, key, { signal, timeout = 4500 } = {}) {
       },
       body: JSON.stringify(data),
     });
-    const body = await res.json();
-    if (!res.ok || body.error) throw Object.assign(new Error(body.error || "房间请求失败"),
-      { field: body.field, code: body.code, roomError: true });
+    const text = await res.text();
+    let body = null;
+    try { body = JSON.parse(text); } catch {}
+    if (!res.ok || !body || body.error) {
+      const status = res.status;
+      const blockedPage = !body && (status === 403 || status === 503 || status === 502 || status === 429);
+      const message = blockedPage
+        ? `房间服务返回 HTTP ${status} 拦截页：当前网络直连被拒（若开了代理，请确认已开启代理后重启 Together）`
+        : (body && typeof body.error === "string" && body.error) || `房间请求失败（HTTP ${status}）`;
+      throw Object.assign(new Error(message), {
+        field: body && body.field,
+        code: (body && body.code) || (blockedPage ? `RELAY_HTTP_${status}` : undefined),
+        roomError: true,
+      });
+    }
     return body;
   } catch (error) {
     if (signal?.aborted) throw signal.reason;

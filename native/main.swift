@@ -25,7 +25,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
       styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel],
       backing: .buffered, defer: false)
     bridge.overlay.panelExclusion = { [weak self] in guard let w = self?.window, w.isVisible else { return nil }; return w.frame }
-    window.title = "Affinity Together"
+    let displayName =
+      (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+      ?? "Affinity Together"
+    window.title = displayName
     window.appearance = NSAppearance(named: .darkAqua)
     bridge.revealPanel = { [weak self] in self?.show() }
     bridge.confirmRoomExit = { [weak self] action, reply in
@@ -48,10 +51,14 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if let f = NSScreen.main?.visibleFrame {
       window.setFrameTopLeftPoint(NSPoint(x: f.maxX - 355, y: f.maxY - 95))
     }
-    window.setFrameAutosaveName("AffinityTogetherPanel")
+    let autosaveKey =
+      (Bundle.main.bundleIdentifier ?? "studio.together.affinity-companion")
+      .split(separator: ".").last.map(String.init) ?? "stable"
+    window.setFrameAutosaveName("AffinityTogetherPanel-\(autosaveKey)")
     menuItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     menuItem.button?.image = NSImage(
-      systemSymbolName: "cursorarrow.motionlines", accessibilityDescription: "Affinity Together")
+      systemSymbolName: "cursorarrow.motionlines", accessibilityDescription: displayName)
+    menuItem.button?.toolTip = displayName
     let menu = NSMenu()
     menu.addItem(withTitle: "显示协作面板", action: #selector(show), keyEquivalent: "")
     let pin = menu.addItem(
