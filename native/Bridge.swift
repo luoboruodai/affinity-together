@@ -6,6 +6,20 @@ struct Person: Identifiable, Equatable {
   let name: String
   let color: String
   let action: String
+  let spectator: Bool
+  let relaxed: Bool
+  let actionActive: Bool
+  init(id: String, name: String, color: String, action: String,
+       spectator: Bool = false, relaxed: Bool = false, actionActive: Bool = false) {
+    self.id = id
+    self.name = name
+    self.color = color
+    self.action = action
+    self.spectator = spectator
+    self.relaxed = relaxed
+    self.actionActive = actionActive
+  }
+  var isChatOnly: Bool { spectator || relaxed }
 }
 struct Reaction: Identifiable, Equatable {
   let emoji: String, count: Int, mine: Bool
@@ -94,6 +108,58 @@ final class Bridge: ObservableObject {
   @Published var alternatives: [String: String] = [:]
   @Published var tab: RoomTab = .comments
   @Published var thread: Int? { didSet { overlay.pins.activeID = thread } }
+  @Published var inlineReplyID: Int?
+  var inlineReplyTarget: Entry? { inlineReplyID.flatMap { id in entries.first { $0.id == id } } }
+  func beginInlineReply(to entry: Entry) {
+    guard connected, !leaving, !roomClosed else { return }
+    let rootTarget: Int
+    if entry.kind == "reply" { rootTarget = entry.rootID ?? entry.target ?? entry.id }
+    else if entry.kind == "comment" || entry.kind == "chat" { rootTarget = entry.id }
+    else { return }
+    inlineReplyID = rootTarget
+    revealPanel?()
+  }
+  struct RoomActivityPrompt: Equatable {
+    let name: String, color: String, detail: String
+    var text: String { Bridge.activityLineText(name: name, action: detail) }
+  }
+  var activityPrompt: RoomActivityPrompt? {
+    Bridge.activityPrompt(from: people, me: me)
+  }
+  static func activityPrompt(from people: [Person], me: String) -> RoomActivityPrompt? {
+    // Only live actionActive members qualify — stale action text ("已取消选择" etc.) must stay silent.
+    guard let active = people.first(where: {
+      $0.id != me && !$0.isChatOnly && $0.actionActive
+        && !$0.action.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }) else { return nil }
+    return RoomActivityPrompt(name: active.name, color: active.color,
+                              detail: active.action.trimmingCharacters(in: .whitespacesAndNewlines))
+  }
+  static func activityLineText(name: String, action: String) -> String {
+    let clean = action.trimmingCharacters(in: .whitespacesAndNewlines)
+    if clean.hasPrefix("正在") { return "\(name) \(clean)" }
+    return "\(name) 正在操作 · \(clean)"
+  }
+  static func chatDraftsAfterSwitching(_ drafts: [String: String]) -> [String: String] {
+    var next = drafts
+    let source = drafts[RoomTab.comments.rawValue] ?? ""
+    let target = drafts[RoomTab.chat.rawValue] ?? ""
+    let hasSource = !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let targetEmpty = target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    if hasSource && targetEmpty {
+      next[RoomTab.chat.rawValue] = source // copy only; comment draft stays saved under its own key
+    }
+    return next
+  }
+  static func switchToChatTitle(drafts: [String: String]) -> String {
+    let source = drafts[RoomTab.comments.rawValue] ?? ""
+    let target = drafts[RoomTab.chat.rawValue] ?? ""
+    let hasSource = !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let targetEmpty = target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    if hasSource && targetEmpty { return "切到发言（带走草稿）" }
+    if hasSource && !targetEmpty { return "切到发言（保留各自草稿）" }
+    return "切到发言"
+  }
   @Published var point: CGPoint?
   @Published var drafts: [String: String] = [:]
   @Published var seen: [Int: Int] = [:]
@@ -120,7 +186,171 @@ final class Bridge: ObservableObject {
     }
   }
   let overlay = Overlay()
-  var draftKey: String { thread.map { "thread-\($0)" } ?? tab.rawValue }
+  private var viewReportingEnabled = false
+  private var lastRemoteViewKeys: [String: String] = [:]
+  @MainActor lazy var viewFollow: ViewFollow = {
+    let controller = ViewFollow()
+    controller.applyFitMapping = { [weak self] rect, zoom in
+      self?.overlay.applyFitMapping(rect, zoom: zoom)
+    }
+    controller.sendLocalView = { [weak self] view in
+      self?.sendViewPayload(view)
+    }
+    controller.currentSpreadIndex = { [weak controller] in controller?.spreadIndex ?? 0 }
+    return controller
+  }()
+  var followCandidates: [Person] {
+    Bridge.filterFollowCandidates(people, me: me)
+  }
+  static func filterFollowCandidates(_ people: [Person], me: String) -> [Person] {
+    people.filter { !$0.id.isEmpty && $0.id != me && !$0.isChatOnly }
+  }
+  static func followState(_ state: JSONObject, raw: [JSONObject], me: String) -> JSONObject {
+    var next = state
+    next["selectionBoxes"] = raw.first(where: { ($0["id"] as? String) == me })?["boxes"] ?? []
+    return next
+  }
+  var canFollowControls: Bool { connected && !spectator }
+  var commentNeedsChatFallback: Bool {
+    thread == nil && inlineReplyID == nil && tab == .comments
+      && (spectator || !overlay.available || (point == nil && selection.isEmpty))
+  }
+  var viewFollowController: ViewFollow {
+    MainActor.assumeIsolated { viewFollow }
+  }
+  private func onMainActor(_ work: @escaping @MainActor () -> Void) {
+    if Thread.isMainThread { MainActor.assumeIsolated { work() } }
+    else { DispatchQueue.main.async { MainActor.assumeIsolated { work() } } }
+  }
+  private func setViewReporting(_ enabled: Bool) {
+    guard viewReportingEnabled != enabled else { return }
+    viewReportingEnabled = enabled
+    send(["op": "viewReporting", "enabled": enabled])
+  }
+  private func sendViewPayload(_ view: [String: Any]?) {
+    guard !spectator else { return }
+    var message: JSONObject = ["op": "view"]
+    message["view"] = view.map { $0 as Any } ?? NSNull()
+    send(message)
+  }
+  func autoAlignCanvas() { runAutoAlign(share: false) }
+  func autoAlignAndShareView() { runAutoAlign(share: true) }
+  private func runAutoAlign(share: Bool) {
+    onMainActor { [weak self] in
+      guard let self else { return }
+      guard self.connected, !self.spectator else {
+        self.viewFollowController.lastStatus = "当前为仅聊天状态，无需对齐画布"
+        return
+      }
+      self.stopFollowing()
+      let controller = self.viewFollowController
+      // ViewFollow snapshots shareOnAlign at entry and resets it; stopFollowing also clears it,
+      // so set the flag AFTER stopping the previous follow/share.
+      controller.shareOnAlign = share
+      _ = controller.autoAlign(spreadBounds: controller.spreadBounds, overlay: self.overlay)
+    }
+  }
+  func manualCalibrateCanvas() {
+    onMainActor { [weak self] in
+      guard let self else { return }
+      self.stopFollowing()
+      self.overlay.calibrate()
+    }
+  }
+  func followMember(_ id: String) {
+    onMainActor { [weak self] in
+      guard let self else { return }
+      guard self.connected, !self.spectator else {
+        self.viewFollowController.lastStatus = "仅聊天状态下不跟随画布视角"
+        return
+      }
+      guard !id.isEmpty, self.followCandidates.contains(where: { $0.id == id }) else {
+        self.stopFollowing()
+        self.viewFollowController.lastStatus = "该成员已离线或为仅聊天，无法跟随"
+        return
+      }
+      if self.viewFollowController.followingMemberID != id {
+        self.viewFollowController.stopFollowing()
+        self.setViewReporting(false)
+        self.lastRemoteViewKeys.removeAll()
+      }
+      self.viewFollowController.startFollowing(memberID: id, overlay: self.overlay) { [weak self] view in
+        self?.sendViewPayload(view)
+      }
+      let active = self.viewFollowController.followingMemberID == id
+      self.setViewReporting(active)
+      if !active && self.viewFollowController.lastStatus.isEmpty {
+        self.viewFollowController.lastStatus = "未能开始跟随，请确认 Affinity 在前台并已连接文档"
+      }
+    }
+  }
+  func stopFollowing() {
+    onMainActor { [weak self] in
+      guard let self else { return }
+      self.viewFollowController.stopFollowing()
+      self.setViewReporting(false)
+      self.lastRemoteViewKeys.removeAll()
+    }
+  }
+  @MainActor private func resetFollowing(clearStatus: Bool) {
+    let controller = viewFollowController
+    let wasReporting = viewReportingEnabled
+    controller.reset()
+    viewReportingEnabled = false
+    lastRemoteViewKeys.removeAll()
+    if wasReporting { send(["op": "viewReporting", "enabled": false]) }
+    if clearStatus { controller.lastStatus = "" }
+  }
+  static func spreadRect(from value: Any?) -> CGRect? {
+    guard let dict = value as? JSONObject,
+      let x = numberValue(dict["x"]), let y = numberValue(dict["y"]),
+      let w = numberValue(dict["width"]), let h = numberValue(dict["height"]),
+      w > 1, h > 1
+    else { return nil }
+    return CGRect(x: x, y: y, width: w, height: h)
+  }
+  static func numberValue(_ raw: Any?) -> CGFloat? {
+    if raw is Bool { return nil }
+    if let n = raw as? NSNumber, n.doubleValue.isFinite { return CGFloat(n.doubleValue) }
+    if let d = raw as? Double, d.isFinite { return CGFloat(d) }
+    return nil
+  }
+  static func viewEventKey(from: String, view: JSONObject) -> String? {
+    guard let spread = numberValue(view["spread"]), spread.rounded(.towardZero) == spread,
+      let zoom = numberValue(view["zoom"]), let cx = numberValue(view["cx"]),
+      let cy = numberValue(view["cy"])
+    else { return nil }
+    return "\(from)|\(spread)|\(zoom)|\(cx)|\(cy)"
+  }
+  static func draftKeyFor(thread: Int?, inlineReplyID: Int?, tab: RoomTab) -> String {
+    if let thread { return "thread-\(thread)" }
+    if let inlineReplyID { return "inline-\(inlineReplyID)" }
+    return tab.rawValue
+  }
+  static func reactionRows(_ items: [Reaction], maxPerRow: Int = 3) -> [[Reaction]] {
+    guard maxPerRow > 0, !items.isEmpty else { return [] }
+    return stride(from: 0, to: items.count, by: maxPerRow).map {
+      Array(items[$0..<min(items.count, $0 + maxPerRow)])
+    }
+  }
+  static func commentPointPickEnabled(spectator: Bool, overlayAvailable: Bool) -> Bool {
+    !spectator && overlayAvailable
+  }
+  static func applySentDraft(drafts: [String: String], itemKey: String, sentText: String,
+                             currentDraftKey: String) -> (drafts: [String: String], clearsInlineTarget: Bool) {
+    var next = drafts
+    var clearTarget = false
+    if next[itemKey] == sentText {
+      next[itemKey] = nil
+      if itemKey == currentDraftKey { clearTarget = true }
+    }
+    return (next, clearTarget)
+  }
+  var draftKey: String { Bridge.draftKeyFor(thread: thread, inlineReplyID: inlineReplyID, tab: tab) }
+  func cancelInlineReply() {
+    // Drafts and failure states stay under their per-target draftKey so re-targeting restores them.
+    inlineReplyID = nil
+  }
   var root: Entry? { entries.first { $0.id == thread } }
   func replies(_ id: Int) -> [Entry] { repliesByRoot[id] ?? [] }
   func unread(_ e: Entry) -> Bool {
@@ -133,6 +363,7 @@ final class Bridge: ObservableObject {
   }
   func openThread(_ id: Int) {
     guard let entry = entries.first(where: { $0.id == id }) else { return }
+    inlineReplyID = nil
     thread = id
     tab = entry.kind == "chat" ? .chat : .comments
     revealPanel?()
@@ -151,13 +382,14 @@ final class Bridge: ObservableObject {
   }
   func choose(_ value: RoomTab) {
     thread = nil
+    inlineReplyID = nil
     tab = value
     noteRead()
   }
   var canPost: Bool {
     guard !leaving && !roomClosed else { return false }
-    if thread == nil && tab == .comments {
-      return overlay.available && (point != nil || !selection.isEmpty)
+    if thread == nil && inlineReplyID == nil && tab == .comments {
+      return !spectator && overlay.available && (point != nil || !selection.isEmpty)
     }
     return connected
   }
@@ -166,18 +398,20 @@ final class Bridge: ObservableObject {
     let raw = drafts[key] ?? ""
     let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard pending == nil, canPost, !text.isEmpty else { return }
+    let replyTarget = thread ?? inlineReplyID
+    let outgoingPoint = replyTarget == nil ? point : nil
     let previous = failedDraftIDs[key]
     let id: String
-    if let previous, previous.text == raw, previous.point == point { id = previous.id }
+    if let previous, previous.text == raw, previous.point == outgoingPoint { id = previous.id }
     else { id = UUID().uuidString }
     var msg: JSONObject = [
-      "op": "say", "kind": thread != nil ? "reply" : tab == .comments ? "comment" : "chat",
+      "op": "say", "kind": replyTarget != nil ? "reply" : tab == .comments ? "comment" : "chat",
       "text": text, "requestId": id,
     ]
-    if let thread { msg["target"] = thread }
-    if thread == nil, tab == .comments, let point { msg["at"] = ["x": point.x, "y": point.y] }
+    if let replyTarget { msg["target"] = replyTarget }
+    if replyTarget == nil, tab == .comments, let point { msg["at"] = ["x": point.x, "y": point.y] }
     pending = id
-    outgoing = (id, key, raw, point)
+    outgoing = (id, key, raw, outgoingPoint)
     if previous?.id != id { draftFailures[key] = nil }
     error = ""
     send(msg)
@@ -264,6 +498,7 @@ final class Bridge: ObservableObject {
     p.terminationHandler = { [weak self] _ in
       DispatchQueue.main.async {
         guard let self, !self.closing else { return }
+        self.resetFollowing(clearStatus: true)
         self.ready = false
         self.busy = false
         self.connected = false
@@ -341,11 +576,23 @@ final class Bridge: ObservableObject {
       me = v["id"] as? String ?? ""
       title = v["title"] as? String ?? ""
       token = v["token"] as? String ?? ""
+      onMainActor { [weak self] in
+        guard let self else { return }
+        self.resetFollowing(clearStatus: true)
+        let controller = self.viewFollowController
+        if let spread = Bridge.numberValue(v["spread"] ?? v["spreadIndex"]), spread >= 0 {
+          controller.spreadIndex = Int(spread)
+        }
+        if let bounds = Bridge.spreadRect(from: v["bounds"]) {
+          controller.spreadBounds = bounds
+        }
+      }
       alternatives = [:]
       for a in v["alternatives"] as? [[String: String]] ?? [] {
         if let k = a["name"], let value = a["token"] { alternatives[k] = value }
       }
     case "left":
+      onMainActor { [weak self] in self?.resetFollowing(clearStatus: true) }
       spectator = false
       ownsRoom = false
       roomClosed = false; syncStage = ""; restoring = false; leaving = false; stage = ""
@@ -356,6 +603,7 @@ final class Bridge: ObservableObject {
       busy = false
       initialAlignment = false
       thread = nil
+      inlineReplyID = nil
       tab = .comments
       point = nil
       seen = [:]
@@ -393,7 +641,10 @@ final class Bridge: ObservableObject {
       if let item = outgoing, item.id == v["requestId"] as? String {
         failedDraftIDs[item.key] = nil
         draftFailures[item.key] = nil
-        if drafts[item.key] == item.text { drafts[item.key] = nil }
+        let outcome = Bridge.applySentDraft(drafts: drafts, itemKey: item.key, sentText: item.text,
+                                            currentDraftKey: draftKey)
+        drafts = outcome.drafts
+        if outcome.clearsInlineTarget { inlineReplyID = nil }
         if item.key == RoomTab.comments.rawValue && point == item.point { point = nil }
         pending = nil
         outgoing = nil
@@ -428,7 +679,10 @@ final class Bridge: ObservableObject {
       let list = raw.map {
         Person(
           id: $0["id"] as? String ?? "", name: $0["name"] as? String ?? "",
-          color: $0["color"] as? String ?? "", action: $0["action"] as? String ?? "")
+          color: $0["color"] as? String ?? "", action: $0["action"] as? String ?? "",
+          spectator: $0["spectator"] as? Bool ?? false,
+          relaxed: $0["relaxed"] as? Bool ?? false,
+          actionActive: $0["actionActive"] as? Bool ?? false)
       }
       if list != people { people = list }
       let feed = v["feed"] as? [JSONObject] ?? []
@@ -466,6 +720,26 @@ final class Bridge: ObservableObject {
       let s = v["selection"] as? [String] ?? []
       if selection != s { selection = s }
       spectator = v["spectator"] as? Bool ?? false
+      if spectator { setViewReporting(false) }
+      onMainActor { [weak self] in
+        guard let self else { return }
+        let controller = self.viewFollowController
+        if let followed = controller.followingMemberID {
+          let peer = raw.first { ($0["id"] as? String) == followed }
+          let chatOnly = (peer?["spectator"] as? Bool ?? false) || (peer?["relaxed"] as? Bool ?? false)
+          if chatOnly || self.spectator {
+            self.stopFollowing()
+            controller.lastStatus = "成员进入仅聊天状态，已退出跟随"
+          }
+        }
+        if let spread = Bridge.numberValue(v["spread"]), spread >= 0,
+          spread.rounded(.towardZero) == spread
+        {
+          controller.spreadIndex = Int(spread)
+        }
+        // Real state only carries peers[].boxes; ViewFollow reads local selectionBoxes.
+        controller.handleStateMessage(Bridge.followState(v, raw: raw, me: self.me))
+      }
       let msg = spectator ? "" : (v["paused"] as? String ?? "")
       let net = v["status"] as? String ?? ""
       if pause != msg { pause = msg }
@@ -481,8 +755,23 @@ final class Bridge: ObservableObject {
       }
       overlay.ink.marks = v["marks"] as? [JSONObject] ?? []
       overlay.comments = overlay.ink.marks.compactMap(CanvasComment.init)
-      overlay.ink.peers = raw.filter { ($0["id"] as? String) != me }
+      overlay.ink.peers = raw.filter { ($0["id"] as? String) != me && !(($0["spectator"] as? Bool ?? false) || ($0["relaxed"] as? Bool ?? false)) }
       overlay.ink.needsDisplay = true
+    case "view":
+      let from = v["from"] as? String ?? ""
+      guard connected, !spectator, !from.isEmpty, from != me,
+        let view = v["view"] as? JSONObject,
+        let key = Bridge.viewEventKey(from: from, view: view)
+      else { break }
+      let matchesFollow = MainActor.assumeIsolated {
+        viewFollowController.followingMemberID == from
+      }
+      guard matchesFollow, lastRemoteViewKeys[from] != key else { break }
+      lastRemoteViewKeys[from] = key
+      onMainActor { [weak self] in
+        guard let self else { return }
+        self.viewFollowController.receiveRemoteView(view, from: from, overlay: self.overlay)
+      }
     default: break
     }
   }
@@ -497,6 +786,7 @@ final class Bridge: ObservableObject {
     }
   }
   func stop() {
+    onMainActor { [weak self] in self?.resetFollowing(clearStatus: true) }
     closing = true
     overlay.clear("")
     try? input?.close()

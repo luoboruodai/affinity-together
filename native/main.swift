@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
   let bridge = Bridge()
   var window: NSPanel!, menuItem: NSStatusItem!, observer: NSObjectProtocol?
   #if TOGETHER_TUNING
@@ -29,7 +29,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
       (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
       ?? "Affinity Together"
     window.title = displayName
-    window.appearance = NSAppearance(named: .darkAqua)
+    window.appearance = NSAppearance(named: .aqua)
     bridge.revealPanel = { [weak self] in self?.show() }
     bridge.confirmRoomExit = { [weak self] action, reply in
       guard let self else { reply(false); return }
@@ -72,11 +72,20 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
       withTitle: "加入时不下载工程（仅聊天）", action: #selector(toggleChatOnlyJoin(_:)),
       keyEquivalent: "")
     chatOnly.state = bridge.chatOnlyJoin ? .on : .off
+    menu.addItem(.separator())
+    let alignItem = menu.addItem(
+      withTitle: "自动识别对齐", action: #selector(autoAlignFromMenu), keyEquivalent: "")
+    alignItem.tag = 7301
+    let followMenuItem = menu.addItem(
+      withTitle: "跟随成员", action: nil, keyEquivalent: "")
+    followMenuItem.tag = 7302
+    followMenuItem.submenu = NSMenu()
     #if TOGETHER_TUNING
     menu.addItem(withTitle: "动效调试", action: #selector(tuneMotion), keyEquivalent: "")
     #endif
     menu.addItem(withTitle: "退出 Together", action: #selector(quit), keyEquivalent: "q")
     for item in menu.items { item.target = self }
+    menu.delegate = self
     menuItem.menu = menu
     observer = NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -151,7 +160,44 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         x: max(safe.minX, min(safe.maxX - window.frame.width, host.maxX - window.frame.width - 12)),
         y: min(safe.maxY, max(safe.minY + window.frame.height, host.maxY - 62))))
   }
-  @objc func quit() { NSApp.terminate(nil) }
+  func menuNeedsUpdate(_ menu: NSMenu) {
+    guard menu === menuItem.menu else { return }
+    guard let followItem = menu.items.first(where: { $0.tag == 7302 }),
+      let submenu = followItem.submenu
+    else { return }
+    let followingID = bridge.viewFollow.followingMemberID
+    followItem.title = followingID != nil ? "跟随成员（退出跟随）" : "跟随成员"
+    submenu.removeAllItems()
+    let stopItem = submenu.addItem(
+      withTitle: "退出跟随", action: #selector(stopFollowFromMenu), keyEquivalent: "")
+    stopItem.target = self
+    stopItem.isEnabled = followingID != nil
+    submenu.addItem(.separator())
+    let candidates = bridge.followCandidates.filter { !$0.id.isEmpty }
+    if candidates.isEmpty {
+      let empty = submenu.addItem(
+        withTitle: "暂无在线成员", action: nil, keyEquivalent: "")
+      empty.isEnabled = false
+    }
+    for person in candidates {
+      let item = submenu.addItem(
+        withTitle: "跟随 \(person.name)", action: #selector(followMemberFromMenu(_:)),
+        keyEquivalent: "")
+      item.target = self
+      item.representedObject = person.id
+      item.state = followingID == person.id ? .on : .off
+    }
+  }
+  @objc func autoAlignFromMenu() { bridge.autoAlignCanvas() }
+  @objc func followMemberFromMenu(_ sender: NSMenuItem) {
+    guard let id = sender.representedObject as? String, !id.isEmpty else { return }
+    bridge.followMember(id)
+  }
+  @objc func stopFollowFromMenu() { bridge.stopFollowing() }
+  @objc func quit() {
+    bridge.stopFollowing()
+    NSApp.terminate(nil)
+  }
   private func askToEndRoom(_ action: RoomExit, reply: @escaping (Bool) -> Void) {
     guard window.attachedSheet == nil else { reply(false); return }
     show()
@@ -167,7 +213,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     askToEndRoom(.quit) { approved in sender.reply(toApplicationShouldTerminate: approved) }
     return .terminateLater
   }
-  func applicationWillTerminate(_ n: Notification) { bridge.stop() }
+  func applicationWillTerminate(_ n: Notification) {
+    bridge.stopFollowing()
+    bridge.stop()
+  }
 }
 let app = NSApplication.shared
 let delegate = Delegate()

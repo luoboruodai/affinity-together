@@ -70,6 +70,14 @@ lines.on("line", (line) => {
     }
     return;
   }
+  if (msg.op === "viewReporting") {
+    if (session) session.setViewReporting(msg.enabled === true);
+    return;
+  }
+  if (msg.op === "view") {
+    if (session) session.setLocalView(msg.view && typeof msg.view === "object" ? msg.view : null);
+    return;
+  }
   queue = queue
     .then(() => command(msg))
     .catch((e) => {

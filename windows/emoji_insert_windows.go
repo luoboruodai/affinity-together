@@ -15,28 +15,9 @@ var insertEmojis = []string{
 }
 
 func (p *panel) insertEmojiMenu() {
-	if p.closed || p.leaving {
-		return
-	}
-	menu, _, _ := ui32.NewProc("CreatePopupMenu").Call()
-	defer ui32.NewProc("DestroyMenu").Call(menu)
-	for i, e := range insertEmojis {
-		flags := uintptr(0)
-		if i > 0 && i%6 == 0 {
-			flags = 0x20 // MF_MENUBARBREAK: start a new column
-		}
-		ui32.NewProc("AppendMenuW").Call(menu, flags, uintptr(i+1), addr(ptr(e)))
-	}
-	var pt uiPoint
-	ui32.NewProc("GetCursorPos").Call(addr(&pt))
-	trigger := p.controls[reactionID]
-	var box uiRect
-	ui32.NewProc("GetWindowRect").Call(trigger, addr(&box))
-	choice, _, _ := ui32.NewProc("TrackPopupMenu").Call(menu, 0x120, signed(box.L), signed(box.T), 0, p.h, 0)
-	if choice == 0 || int(choice) > len(insertEmojis) {
-		return
-	}
-	p.insertIntoDraft(insertEmojis[choice-1])
+	// uispace-style picker with search, category tabs, keyboard nav and preview.
+	// insertEmojis remains the fallback catalog when the JSON resource is absent.
+	p.openEmojiPicker()
 }
 
 func (p *panel) insertIntoDraft(text string) {

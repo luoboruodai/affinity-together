@@ -18,6 +18,11 @@ export class Session {
     this.spectator = false;
     this.affinityVersion = null;
     this.localView = null;
+    this.sentViewJson = "null";
+    this.sentAffinityVersionJson = undefined;
+    this.viewReporting = false;
+    this.reportedViews = new Map();
+    this.viewPush = Promise.resolve();
     this.peers = [];
     this.feed = [];
     this.entries = [];
@@ -157,22 +162,53 @@ export class Session {
             if (fresh.appVersion || fresh.appBuild) this.affinityVersion = { version: String(fresh.appVersion || ""), build: String(fresh.appBuild || ""), platform: String(fresh.platform || "") };
           }
         } catch {}
-        try { result = await doJoin(true); } catch { throw e; }
+        try { result = await doJoin(true); }
+        catch (retryError) { if (retryError.code === "BASELINE_MISMATCH") throw e; throw retryError; }
       }
     }
     this.spectator = result.spectator === true;
+    if (skipCopy && !this.spectator) {
+      await call(this.endpoint.origin, { op: "leave" }, result.key, { signal: this.abort.signal }).catch(() => {});
+      throw Error("房间服务未启用仅聊天，已取消加入且未改动本地文档");
+    }
     this.key = result.key;
+    this.sentAffinityVersionJson = JSON.stringify(this.affinityVersion || null);
+    this.sentViewJson = "null";
     this.checkActive();
     this.id = result.id;
     this.accept(result);
     this.record(snap);
     this.emit({ type: "joined", id: this.id, ownsRoom: Boolean(this.relay), token: this.invite,
-      alternatives: this.alternatives || [], title: this.title, bounds: this.local.bounds, spectator: this.spectator,
+      alternatives: this.alternatives || [], title: this.title, bounds: this.local.bounds, spread: this.spread ?? 0, spectator: this.spectator,
       transport: this.endpoint.transport || "direct", relayURL: this.endpoint.relayURL || "" });
     this.progress("start", "complete", "", false);
     this.publish();
+    this.scheduleFontReport();
     this.schedulePresence();
     if (!this.spectator) this.scheduleHost();
+  }
+  scheduleFontReport() {
+    if (this.spectator || this.ended || typeof this.host.documentFonts !== "function") return;
+    let timer;
+    this.fontsTask = Promise.race([
+      Promise.resolve().then(() => this.host.documentFonts()),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error("字体读取超时")), 4000);
+        timer.unref?.();
+      }),
+    ]).then(async fonts => {
+      if (this.spectator || this.ended || !Array.isArray(fonts)) return;
+      const out = [], seen = new Set();
+      for (const item of fonts) {
+        if (typeof item !== "string") continue;
+        const name = item.trim().slice(0, 80);
+        if (!name || seen.has(name)) continue;
+        seen.add(name); out.push(name);
+        if (out.length >= 150) break;
+      }
+      if (!out.length || this.spectator || this.ended) return;
+      await this.request({ op: "sync", fonts: out });
+    }).catch(() => {}).finally(() => clearTimeout(timer));
   }
   record(snap) {
     this.snap = snap;
@@ -187,6 +223,7 @@ export class Session {
     if (result.peers && (result.clock ?? 0) >= this.lastSeen) {
       this.peers = result.peers;
       this.lastSeen = result.clock ?? 0;
+      if (this.viewReporting && Array.isArray(result.peers)) this.emitViewChanges(result.peers);
     }
     if (result.capabilities) this.capabilities = {
       replies: result.capabilities.replies === true,
@@ -306,6 +343,7 @@ export class Session {
       paused: this.spectator ? "" : this.paused,
       status: this.status,
       spectator: this.spectator,
+      spread: this.spread,
       roomClosed: this.roomClosed === true,
       selection: this.spectator ? [] : this.selection.map((i) => names[i]),
       calibratable: !this.spectator && !!this.snap && !this.paused && !this.status,
@@ -319,15 +357,21 @@ export class Session {
   schedulePresence() {
     if (this.ended) return;
     this.presenceTimer = setTimeout(async () => {
+      const verJson = JSON.stringify(this.affinityVersion || null);
+      const sendVer = verJson !== this.sentAffinityVersionJson;
+      const viewJson = JSON.stringify(this.localView ?? null);
+      const sendView = !this.spectator && viewJson !== this.sentViewJson;
       try {
         const r = await this.request({
           op: "sync",
           cursor: this.spectator || this.paused ? null : this.cursor,
           selection: this.spectator || this.paused ? [] : this.selection,
           interaction: !this.spectator && !this.paused && this.interaction,
-          ...(this.affinityVersion ? { affinityVersion: this.affinityVersion } : {}),
-          ...(!this.spectator && this.localView ? { view: this.localView } : {}),
+          ...(sendVer ? { affinityVersion: this.affinityVersion } : {}),
+          ...(sendView ? { view: this.localView } : {}),
         });
+        if (sendVer) this.sentAffinityVersionJson = verJson;
+        if (sendView) this.sentViewJson = viewJson;
         this.accept(r);
         this.status = "";
         this.presenceFailures = 0;
@@ -349,7 +393,7 @@ export class Session {
     }, 85);
   }
   scheduleHost() {
-    if (this.ended || this.paused) return;
+    if (this.ended || this.paused || this.spectator) return;
     this.hostTimer = setTimeout(async () => {
       try {
         await this.step();
@@ -370,6 +414,7 @@ export class Session {
     }, 550);
   }
   async step() {
+    if (this.spectator || this.ended) return;
     const snap = await this.slow("readingDocument", "正在读取文档，同步将在读取完成后继续…", () => this.host.snapshot({ preview: false }));
     if (this.ended) return;
     if (snap.documentId !== this.doc || (snap.spreadIndex ?? 0) !== this.spread)
@@ -430,18 +475,78 @@ export class Session {
     this.record(current);
   }
   setLocalView(view) {
-    this.localView = view && typeof view === "object" ? { spread: view.spread, zoom: view.zoom, cx: view.cx, cy: view.cy } : null;
+    this.localView = view && typeof view === "object" && !Array.isArray(view) ? { ...view } : null;
+    if (this.ended || this.spectator || !this.key) return;
+    // Latest-value coalescing: at most one request in flight plus one pending
+    // slot, so bursts of view updates never queue unbounded requests.
+    // Transient failures are retried with bounded backoff; if still unsent after
+    // pump retries, sentViewJson stays dirty so schedulePresence retries too.
+    this.pendingViewSet = true;
+    if (this.viewSending) return;
+    this.viewSending = true;
+    this.viewPush = (async () => {
+      let failures = 0;
+      try {
+        while (!this.ended && !this.spectator && this.key) {
+          const payload = this.localView;
+          const payloadJson = JSON.stringify(payload ?? null);
+          this.pendingViewSet = false;
+          try {
+            const r = await this.request({ op: "sync", view: payload });
+            this.sentViewJson = payloadJson;
+            this.accept(r);
+            this.publish();
+            failures = 0;
+            if (payloadJson === JSON.stringify(this.localView ?? null) && !this.pendingViewSet) break;
+          } catch {
+            failures++;
+            if (failures >= 4 || this.ended || this.spectator) break;
+            await new Promise(resolve => setTimeout(resolve, 80 * failures));
+            if (JSON.stringify(this.localView ?? null) !== payloadJson) failures = 0;
+          }
+        }
+      } finally { this.viewSending = false; }
+    })();
+  }
+  setViewReporting(enabled) {
+    const on = enabled === true && !this.spectator;
+    if (this.viewReporting === on) return;
+    this.viewReporting = on;
+    this.reportedViews.clear();
+    // Emit existing peer views immediately so a stationary target is not missed.
+    if (on && Array.isArray(this.peers)) this.emitViewChanges(this.peers);
+  }
+  emitViewChanges(peersList) {
+    if (!this.viewReporting || this.spectator) return;
+    for (const p of peersList) {
+      if (!p || p.id === this.id) continue;
+      if (!p.view || typeof p.view !== "object") { this.reportedViews.delete(p.id); continue; }
+      const key = JSON.stringify(p.view);
+      if (this.reportedViews.get(p.id) === key) continue;
+      this.reportedViews.set(p.id, key);
+      this.emit({ type: "view", from: p.id, view: p.view });
+    }
   }
   async say(kind, text, target, at, requestId) {
     if (kind === "reply" && !this.capabilities.replies)
       throw Error("当前房间版本不支持文字回复。请升级房主后重试；也可另发普通发言");
     const explicitPoint = at !== undefined;
-    const packet = {
-      op: "say", kind, text, target, requestId,
-      index: explicitPoint ? null : this.selection[0],
-      at: explicitPoint ? at : this.cursor ?? this.lastPoint,
-      ...(explicitPoint ? { anchor: "point" } : {}),
-    };
+    let packet;
+    if (this.spectator) {
+      packet = { op: "say", kind, text, target, requestId };
+      if (kind === "comment") {
+        if (!explicitPoint || !at || ![at.x, at.y].every(n => Number.isFinite(n) && n >= 0 && n <= 1))
+          throw Error("仅聊天模式发表评论需要指定有效点位");
+        packet.index = null; packet.at = at; packet.anchor = "point";
+      }
+    } else {
+      packet = {
+        op: "say", kind, text, target, requestId,
+        index: explicitPoint ? null : this.selection[0],
+        at: explicitPoint ? at : this.cursor ?? this.lastPoint,
+        ...(explicitPoint ? { anchor: "point" } : {}),
+      };
+    }
     // A manual retry must keep the original canvas anchor even if the selection moved.
     if (requestId) {
       this.unsent ??= new Map();
@@ -454,6 +559,7 @@ export class Session {
   }
 
   async resume() {
+    if (this.spectator) { this.paused = ""; this.status = ""; this.publish(); return; }
     if (!this.paused) return;
     clearTimeout(this.hostTimer);
     this.progress("resume", "checkingDocument", "正在检查房间连接、原文档与图层状态…");

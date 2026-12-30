@@ -49,18 +49,23 @@ private final class CommentPreviewSurface: NSView {
   override var isFlipped: Bool { false }
   override func draw(_ dirtyRect: NSRect) {
     guard let context = NSGraphicsContext.current?.cgContext else { return }
-    context.setFillColor((active ? PinButton.activeColor : .white).cgColor)
-    // The preview shares the pin's lower-left screen anchor.
-    let rounded = CGPath(roundedRect: bounds, cornerWidth: 20, cornerHeight: 20, transform: nil)
-    let anchor = CGPath(rect: CGRect(x: 0, y: 0, width: 20, height: 20), transform: nil)
-    context.addPath(rounded.union(anchor))
+    context.setFillColor((active ? PanelPalette.accentFill : PanelPalette.surface).cgColor)
+    // Visual corner polish only; anchor/positioning geometry is unchanged.
+    let rounded = CGPath(roundedRect: bounds, cornerWidth: 16, cornerHeight: 16, transform: nil)
+    let anchor = CGPath(rect: CGRect(x: 0, y: 0, width: 16, height: 16), transform: nil)
+    let shape = rounded.union(anchor)
+    context.addPath(shape)
     context.fillPath()
+    context.setStrokeColor(PanelPalette.hairline.cgColor)
+    context.setLineWidth(1)
+    context.addPath(shape)
+    context.strokePath()
   }
 }
 
 private final class PinButton: NSButton {
   static let side: CGFloat = 40
-  static let activeColor = NSColor(srgbRed: 0.04, green: 0.60, blue: 1, alpha: 1)
+  static let activeColor = PanelPalette.accentFill
   override var isFlipped: Bool { false }
   var emphasized = false { didSet { needsDisplay = true } }
   var participantCount: Int { min(3, comment?.participants.count ?? 1) }
@@ -83,19 +88,24 @@ private final class PinButton: NSButton {
     let outer = bounds.insetBy(dx: PanelGeometry.unit, dy: PanelGeometry.unit)
     NSGraphicsContext.saveGraphicsState()
     let shadow = NSShadow()
-    shadow.shadowColor = NSColor.black.withAlphaComponent(0.27)
-    shadow.shadowBlurRadius = 3
-    shadow.shadowOffset = NSSize(width: 0, height: -1)
+    shadow.shadowColor = NSColor.black.withAlphaComponent(0.14)
+    shadow.shadowBlurRadius = 8
+    shadow.shadowOffset = NSSize(width: 0, height: -2)
     shadow.set()
     if let context = NSGraphicsContext.current?.cgContext {
-      context.addPath(commentSurface(outer))
-      context.setFillColor((emphasized ? Self.activeColor : .white).cgColor)
+      let path = commentSurface(outer)
+      context.addPath(path)
+      context.setFillColor((emphasized ? Self.activeColor : PanelPalette.surface).cgColor)
       context.fillPath()
+      context.setStrokeColor(PanelPalette.hairline.cgColor)
+      context.setLineWidth(1)
+      context.addPath(path)
+      context.strokePath()
     }
     NSGraphicsContext.restoreGraphicsState()
     for (index, person) in c.participants.prefix(3).enumerated() {
       let avatar = CGRect(x: outer.minX + 4 + CGFloat(index) * 20, y: outer.minY + 4, width: 24, height: 24)
-      NSColor.white.setFill()
+      PanelPalette.surface.setFill()
       NSBezierPath(ovalIn: avatar.insetBy(dx: -1, dy: -1)).fill()
       memberColor(person.color).setFill()
       NSBezierPath(ovalIn: avatar).fill()
@@ -303,8 +313,10 @@ final class CommentPins: NSObject {
     let width = min(area.width, 320)
     let body = NativeTextView()
     let selected = activeID == id
-    let foreground: NSColor = selected ? .white : NSColor(white: 0.12, alpha: 1)
-    body.configure(item.body, font: .systemFont(ofSize: 13), color: foreground, role: .body, lines: 3)
+    let foreground = PanelPalette.ink
+    // Ink stays ≥4.5:1 on both surface and accentFill; accentText highlight is display-only.
+    body.configure(item.body, font: .systemFont(ofSize: 13), color: foreground, role: .body, lines: 3,
+                   mentionColor: PanelPalette.accentText)
     let bodyHeight = min(60, max(20, body.measuredSize(width: max(1, width - 24)).height))
     let size = CGSize(width: width, height: min(area.height, bodyHeight + (item.replies > 0 ? 108 : 84)))
     if item != renderedPreview || p.contentView?.bounds.size != size {
@@ -333,18 +345,19 @@ final class CommentPins: NSObject {
         disc.addSubview(initial)
         content.addSubview(disc)
       }
-      let secondary = foreground.withAlphaComponent(0.65)
+      // muted never sits on accentFill; active card detail text uses ink instead.
+      let detailColor: NSColor = selected ? PanelPalette.ink : PanelPalette.muted
       let timeWidth: CGFloat = width >= 192 ? 76 : 0
       label(item.name, .systemFont(ofSize: 12, weight: .semibold), foreground,
             CGRect(x: 12, y: size.height - 60, width: width - 24 - timeWidth, height: 20))
       if timeWidth > 0 {
-        label(messageTime(item.time), .monospacedDigitSystemFont(ofSize: 11, weight: .regular), secondary,
+        label(messageTime(item.time), .monospacedDigitSystemFont(ofSize: 11, weight: .regular), detailColor,
               CGRect(x: width - timeWidth - 12, y: size.height - 60, width: timeWidth, height: 20))
       }
       body.frame = CGRect(x: 12, y: max(12, size.height - 64 - bodyHeight), width: width - 24, height: bodyHeight)
       content.addSubview(body)
       if item.replies > 0 {
-        label(String(item.replies) + " 条回复", .systemFont(ofSize: 11), secondary,
+        label(String(item.replies) + " 条回复", .systemFont(ofSize: 11, weight: .medium), detailColor,
               CGRect(x: 12, y: 8, width: width - 24, height: 20))
       }
       p.contentView = content

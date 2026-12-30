@@ -200,12 +200,7 @@ func (p *panel) layoutFeedback() {
 	r := client(p.h)
 	gap := dpi(16)
 	width := min(dpi(292), r.R-2*gap)
-	composerTop := r.B - dpi(48)
-	if p.tab == "comments" && p.thread == 0 {
-		composerTop = r.B - dpi(76)
-	} else if p.tab == "activity" {
-		composerTop = r.B - dpi(36)
-	}
+	composerTop := p.composerTopY(r.B)
 	contentTop := dpi(134)
 	safeBottom := composerTop - gap
 	p.text(historyID, fmt.Sprintf("回复提醒，%d 条未读", p.inbox.unread()))
@@ -359,6 +354,9 @@ func (p *panel) syncTitle() {
 	title := p.title
 	if title == "" || title == "<未命名>" {
 		title = "未命名文档"
+	}
+	if p.hotbox {
+		title += " · Hotbox v6"
 	}
 	p.text(titleID, title)
 }

@@ -24,8 +24,10 @@ const cleanView = (v) => {
   const nums = [v.spread, v.zoom, v.cx, v.cy];
   if (!nums.every(n => Number.isFinite(n))) return null;
   if (!Number.isInteger(v.spread) || v.spread < 0 || v.spread > 100000) return null;
-  if (v.zoom < 5 || v.zoom > 2000 || Math.abs(v.cx) > 1e7 || Math.abs(v.cy) > 1e7) return null;
-  return { spread: v.spread, zoom: Math.round(v.zoom * 100) / 100, cx: Math.round(v.cx * 1000) / 1000, cy: Math.round(v.cy * 1000) / 1000 };
+  if (v.zoom < 10 || v.zoom > 2000 || Math.abs(v.cx) > 1e7 || Math.abs(v.cy) > 1e7) return null;
+  if (v.ts !== undefined && (!Number.isSafeInteger(v.ts) || v.ts < 0)) return null;
+  return { spread: v.spread, zoom: Math.round(v.zoom * 100) / 100, cx: Math.round(v.cx * 1000) / 1000, cy: Math.round(v.cy * 1000) / 1000,
+    ...(v.ts !== undefined ? { ts: v.ts } : {}) };
 };
 const cleanFonts = (v) => {
   if (!Array.isArray(v)) return null;
@@ -82,6 +84,7 @@ export function roomState(board, { roomKey, base, currentSignature, saved, allow
       board: since === rev ? undefined : board,
       peers: [...members.values()].filter(m => Date.now() - m.seen < 5500)
         .map(({ seen, edits = [], actionKind, interaction, editing, ...p }) => ({ ...p,
+          relaxed: p.spectator === true,
           ...(typeof interaction === "boolean" ? {
             actionActive: interaction || editing || (actionKind === "selection" && p.selection.length > 0)
           } : {}),
@@ -107,7 +110,7 @@ export function roomState(board, { roomKey, base, currentSignature, saved, allow
       const used = new Set([...members.values()].map(m => m.color));
       const m = { id: crypto.randomUUID(), name, color: colors.find(c => !used.has(c)),
         selection: [], cursor: null, action: relaxed ? "已加入（仅聊天）" : "已加入", seen: Date.now(), edits: [],
-        ...(relaxed ? { spectator: true } : {}) };
+        ...(relaxed ? { spectator: true, relaxed: true } : {}) };
       const ver = cleanAffinityVersion(body.affinityVersion);
       if (ver) m.affinityVersion = ver;
       const fonts = cleanFonts(body.fonts);
@@ -116,7 +119,7 @@ export function roomState(board, { roomKey, base, currentSignature, saved, allow
       const key = roomSecret(); members.set(key, m);
       delivered.set(m, new Set());
       event(m, "event", relaxed ? "加入房间（仅聊天）" : "加入房间");
-      return { id: m.id, key, ...(relaxed ? { spectator: true } : {}), ...state(-1, -1, m) };
+      return { id: m.id, key, spread: Number.isSafeInteger(board.spread) ? board.spread : 0, ...(relaxed ? { spectator: true } : {}), ...state(-1, -1, m) };
     }
     const m = members.get(auth);
     if (!m) throw Error("会话已结束，请重新加入");
@@ -127,33 +130,40 @@ export function roomState(board, { roomKey, base, currentSignature, saved, allow
         const ver = cleanAffinityVersion(body.affinityVersion);
         if (ver) m.affinityVersion = ver; else delete m.affinityVersion;
       }
-      if (Object.hasOwn(body, "view")) {
-        const vw = m.spectator ? null : cleanView(body.view);
-        if (vw) m.view = vw; else delete m.view;
+      if (m.spectator) {
+        // Chat-only spectators never broadcast cursor, selection, gesture or viewport.
+        m.cursor = null; m.selection = []; m.interaction = false; m.editing = false;
+        delete m.view;
+      } else {
+        if (Object.hasOwn(body, "view")) {
+          const vw = cleanView(body.view);
+          if (vw) m.view = vw; else delete m.view;
+        }
+        if (Object.hasOwn(body, "cursor")) m.cursor = roomPoint(body.cursor);
+        if (typeof body.interaction === "boolean") {
+          if (body.interaction && m.interaction !== true && m.actionKind === "edit") {
+            m.actionKind = "selection";
+            m.action = m.selection.length ? "选中「" + (board.layers[m.selection[0]].name || "未命名图层") + "」" : "";
+          }
+          m.interaction = body.interaction;
+          if (!body.interaction) m.editing = false;
+        }
+        if (Array.isArray(body.selection)) {
+          const sel = [...new Set(body.selection.filter(layer))].slice(0, 32);
+          if (JSON.stringify(sel) !== JSON.stringify(m.selection)) {
+            m.selection = sel;
+            m.actionKind = "selection";
+            m.action = sel.length ? "选中「" + (board.layers[sel[0]].name || "未命名图层") + "」" : "已取消选择";
+            if (sel.length) event(m, "event", m.action, sel[0]);
+          }
+        }
       }
       if (Object.hasOwn(body, "fonts")) {
         const fs = cleanFonts(body.fonts);
         if (fs) m.fonts = fs; else delete m.fonts;
       }
-      if (Object.hasOwn(body, "cursor")) m.cursor = roomPoint(body.cursor);
-      if (typeof body.interaction === "boolean") {
-        if (body.interaction && m.interaction !== true && m.actionKind === "edit") {
-          m.actionKind = "selection";
-          m.action = m.selection.length ? "选中「" + (board.layers[m.selection[0]].name || "未命名图层") + "」" : "";
-        }
-        m.interaction = body.interaction;
-        if (!body.interaction) m.editing = false;
-      }
-      if (Array.isArray(body.selection)) {
-        const sel = [...new Set(body.selection.filter(layer))].slice(0, 32);
-        if (JSON.stringify(sel) !== JSON.stringify(m.selection)) {
-          m.selection = sel;
-          m.actionKind = "selection";
-          m.action = sel.length ? "选中「" + (board.layers[sel[0]].name || "未命名图层") + "」" : "已取消选择";
-          if (sel.length) event(m, "event", m.action, sel[0]);
-        }
-      }
     } else if (body.op === "edit") {
+      if (m.spectator) throw Object.assign(Error("仅聊天模式不能修改图层"), { code: "SPECTATOR_READONLY" });
       validateOps(board, body.ops);
       m.edits = [];
       m.actionKind = "edit";
@@ -180,7 +190,9 @@ export function roomState(board, { roomKey, base, currentSignature, saved, allow
       if (kind === "comment" && original) throw Error("新评论不能指定回复目标");
       if (body.anchor !== undefined && body.anchor !== "point") throw Error("评论锚点无效");
       if (body.anchor === "point" && (kind !== "comment" || !roomPoint(body.at))) throw Error("显式点位仅适用于有效的新评论");
-      let index = body.anchor === "point" ? null : layer(body.index) ? body.index : null;
+      if (m.spectator && kind === "comment" && (body.anchor !== "point" || !roomPoint(body.at)))
+        throw Error("仅聊天模式发表评论需要指定有效点位");
+      let index = m.spectator ? null : body.anchor === "point" ? null : layer(body.index) ? body.index : null;
       let at = roomPoint(body.at);
       if (kind === "comment" && index === null && !at) throw Error("请先对齐画布，并将指针移到希望评论的位置");
       if (kind === "reply") {

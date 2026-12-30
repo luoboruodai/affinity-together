@@ -1,12 +1,40 @@
 import AppKit
 
 enum PanelPalette {
-  // Graphite and mint from the 0.1.1 panel.
-  static let background = NSColor(srgbRed: 0.115, green: 0.122, blue: 0.13, alpha: 1)
-  static let raised = NSColor(srgbRed: 0.175, green: 0.185, blue: 0.19, alpha: 1)
-  static let field = NSColor(srgbRed: 36/255, green: 41/255, blue: 43/255, alpha: 1)
-  static let fieldEdge = NSColor(srgbRed: 40/255, green: 40/255, blue: 42/255, alpha: 1)
-  static let primary = NSColor(srgbRed: 0.94, green: 0.945, blue: 0.94, alpha: 1)
-  static let secondary = NSColor(srgbRed: 0.69, green: 0.71, blue: 0.71, alpha: 1)
-  static let accent = NSColor(srgbRed: 0.52, green: 0.83, blue: 0.73, alpha: 1)
+  private static func rgb(_ hex: UInt32) -> NSColor {
+    NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+            green: CGFloat((hex >> 8) & 0xFF) / 255,
+            blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+  }
+
+  // Warm cream + sage + coral tokens (CONTRACT.md, fixed sRGB, never dynamic light/dark).
+  static let canvas = rgb(0xF5F2E9)
+  static let surface = rgb(0xFCFBF7)
+  static let raised = rgb(0xECE9DF)
+  static let hover = rgb(0xE4E1D5)
+  static let hairline = rgb(0xD8D6CA)
+
+  static let ink = rgb(0x1D332A)
+  static let secondary = rgb(0x4B5C53)
+  static let muted = rgb(0x5C6C63)
+
+  static let accentFill = rgb(0xCDE098)
+  static let accentText = rgb(0x3B5A24)
+  static let chipMineFill = rgb(0xF1F5EA)
+
+  static let coralFill = rgb(0xE8855A)
+  static let coralSoft = rgb(0xF7E2D6)
+  static let coralInk = rgb(0xA63A15)
+
+  static let online = rgb(0x3E8E62)
+  static let pastelHalos: [NSColor] = [
+    rgb(0xDDF2E1), rgb(0xF4ECC8), rgb(0xE9E1F8), rgb(0xF6E0D4),
+  ]
+
+  // Backward-compatible token names (accent is text-safe accentText; fills use accentFill explicitly).
+  static let background = canvas
+  static let field = surface
+  static let fieldEdge = hairline
+  static let primary = ink
+  static let accent = accentText
 }

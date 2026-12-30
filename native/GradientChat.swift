@@ -12,26 +12,58 @@ enum GradientChatStyle {
   static let verticalPadding: CGFloat = 8
   static let radius: CGFloat = 20
   static let sideInset: CGFloat = 24
+  // Pinterest ref-1/2/3: tight same-author stack (4pt) and clear cross-author group (12pt).
   static let insideGap: CGFloat = 4
-  static let groupGap: CGFloat = 8
-  static let spring = Animation.spring(response: 0.52, dampingFraction: 0.92)
-  static let entrance = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.44)
-  static let theirs = Color(red: 38 / 255, green: 38 / 255, blue: 42 / 255)
+  static let groupGap: CGFloat = 12
+  // Warm cream/sage tokens: mine accentFill #CDE098 + ink, theirs surface + ≤6% member tint + hairline.
+  static let mineFill = PanelPalette.accentFill
+  static let bodyText = PanelPalette.ink
+  static func theirsFill(memberHex: String) -> NSColor {
+    let tint = memberColor(memberHex)
+    let base = PanelPalette.surface
+    let blend = 0.06
+    return NSColor(srgbRed: tint.redComponent * blend + base.redComponent * (1 - blend),
+                   green: tint.greenComponent * blend + base.greenComponent * (1 - blend),
+                   blue: tint.blueComponent * blend + base.blueComponent * (1 - blend),
+                   alpha: 1)
+  }
+  static func contrastRatio(_ a: NSColor, _ b: NSColor) -> Double {
+    func linear(_ channel: CGFloat) -> Double {
+      let c = Double(channel)
+      return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+    }
+    func luminance(_ color: NSColor) -> Double {
+      let srgb = color.usingColorSpace(.sRGB) ?? color
+      return 0.2126 * linear(srgb.redComponent) + 0.7152 * linear(srgb.greenComponent)
+        + 0.0722 * linear(srgb.blueComponent)
+    }
+    let high = max(luminance(a), luminance(b)), low = min(luminance(a), luminance(b))
+    return (high + 0.05) / (low + 0.05)
+  }
+  static let spring = Animation.spring(response: 0.4, dampingFraction: 1.0)
+  static let entrance = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.28)
+  static let theirs = Color(nsColor: PanelPalette.surface)
+  // Retained symbol for compatibility; palette is flat, not a teal gradient.
   static let stops: [Gradient.Stop] = [
-    .init(color: Color(red: 11 / 255, green: 127 / 255, blue: 134 / 255), location: 0),
-    .init(color: Color(red: 13 / 255, green: 148 / 255, blue: 136 / 255), location: 0.28),
-    .init(color: Color(red: 16 / 255, green: 163 / 255, blue: 127 / 255), location: 0.60),
-    .init(color: Color(red: 31 / 255, green: 191 / 255, blue: 143 / 255), location: 1),
+    .init(color: Color(nsColor: PanelPalette.accentFill), location: 0),
+    .init(color: Color(nsColor: PanelPalette.accentFill), location: 1),
   ]
   private static let widthCache: NSCache<NSString, NSNumber> = {
     let cache = NSCache<NSString, NSNumber>(); cache.countLimit = 256; return cache
   }()
+  /// Pure vertical slot inset between row slots (excludes footer/metadata slots removed from the tree).
+  static func topInset(for index: Int, in entries: [Entry]) -> CGFloat {
+    guard index > 0, index < entries.count else { return 0 }
+    return GradientChatSnapshot.startsGroup(index, in: entries) ? groupGap : insideGap
+  }
+  static func chatFooterVisible(reactionCount: Int) -> Bool { reactionCount > 0 }
+
   static func bubbleWidth(_ text: String, viewport: CGFloat) -> CGFloat {
     let available = max(100, floor(min(316, viewport - 2 * sideInset) / 4) * 4)
     let key = "\(available):\(text)" as NSString
     if let cached = widthCache.object(forKey: key) { return CGFloat(cached.doubleValue) }
     let textWidth = available - 2 * horizontalPadding
-    let measured = NativeTypography.layout(text, font: font, color: .white, width: textWidth)
+    let measured = NativeTypography.layout(text, font: font, color: bodyText, width: textWidth)
     let result = min(available, max(32, ceil((measured.size.width + 2 * horizontalPadding) / 4) * 4))
     widthCache.setObject(NSNumber(value: Double(result)), forKey: key)
     return result
@@ -60,6 +92,10 @@ struct GradientChatSnapshot {
   static func startsGroup(_ index: Int, in entries: [Entry]) -> Bool {
     index == 0 || entries[index - 1].authorID != entries[index].authorID
       || entries[index - 1].kind == "reaction" || entries[index].kind == "reaction"
+  }
+  /// Pure group-header predicate shared by layout gap and metadata visibility.
+  static func showsMetadata(_ index: Int, in entries: [Entry]) -> Bool {
+    startsGroup(index, in: entries)
   }
 }
 
@@ -235,6 +271,12 @@ private struct GradientScrollProbe: NSViewRepresentable {
 /// Only the existing room chat and its replies opt into this view. Callers retain
 /// their author/time, reaction menu, reaction buttons and thread navigation.
 /// Give each list/thread a distinct identity (and `.id(identity)` at the callsite).
+struct ChatBubbleMenuItem: Identifiable {
+  let id: String
+  let title: String
+  let run: () -> Void
+}
+
 struct GradientChatThread<Metadata: View, Actions: View, Footer: View>: View {
   let entries: [Entry]
   let me: String
@@ -248,6 +290,8 @@ struct GradientChatThread<Metadata: View, Actions: View, Footer: View>: View {
   let sharedRootID: Int?
   let focusReturnID: Int?
   let viewportStore: GradientChatViewportStore?
+  let hasFooter: (Entry) -> Bool
+  let menuItems: (Entry) -> [ChatBubbleMenuItem]
   private let reduceMotionOverride: Bool?
   @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
   private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
@@ -268,7 +312,9 @@ struct GradientChatThread<Metadata: View, Actions: View, Footer: View>: View {
        @ViewBuilder footer: @escaping (Entry) -> Footer,
        open: ((Entry) -> Void)? = nil, reduceMotionOverride: Bool? = nil,
        sharedNamespace: Namespace.ID? = nil, sharedRootID: Int? = nil,
-       focusReturnID: Int? = nil, viewportStore: GradientChatViewportStore? = nil) {
+       focusReturnID: Int? = nil, viewportStore: GradientChatViewportStore? = nil,
+       hasFooter: @escaping (Entry) -> Bool = { _ in true },
+       menuItems: @escaping (Entry) -> [ChatBubbleMenuItem] = { _ in [] }) {
     self.entries = entries; self.me = me; self.identity = identity
     self.unread = unread
     self.metadata = metadata; self.actions = actions; self.footer = footer; self.open = open
@@ -276,6 +322,7 @@ struct GradientChatThread<Metadata: View, Actions: View, Footer: View>: View {
     self.sharedNamespace = sharedNamespace; self.sharedRootID = sharedRootID
     self.focusReturnID = focusReturnID
     self.viewportStore = viewportStore
+    self.hasFooter = hasFooter; self.menuItems = menuItems
     _position = State(initialValue: GradientChatScrollPosition(store: viewportStore))
   }
   var body: some View {
@@ -287,18 +334,17 @@ struct GradientChatThread<Metadata: View, Actions: View, Footer: View>: View {
         VStack(spacing: 0) {
           ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
             let mine = entry.authorID == me && !me.isEmpty
-            let starts = GradientChatSnapshot.startsGroup(index, in: entries)
-            GradientChatRow(entry: entry, mine: mine,
+            GradientChatRow(entry: entry, mine: mine, showsMetadata: GradientChatSnapshot.showsMetadata(index, in: entries),
               unread: unread(entry),
               width: GradientChatStyle.bubbleWidth(entry.body, viewport: viewport.size.width),
               threadHeight: max(viewport.size.height, threadHeight), space: coordinateSpace,
               arriving: liveArrivals.contains(entry.id), reduceMotion: reduceMotion,
               sharedNamespace: sharedNamespace,
               sharedID: entry.id == sharedRootID ? "chat-\(entry.id)" : nil,
-              sharedSource: open != nil,
+              sharedSource: open != nil, hasFooter: hasFooter(entry), menuItems: menuItems(entry),
               metadata: metadata(entry), actions: actions(entry), footer: footer(entry),
               open: entry.kind == "chat" ? open.map { action in { action(entry) } } : nil)
-              .padding(.top, index == 0 ? 0 : starts ? GradientChatStyle.groupGap : GradientChatStyle.insideGap)
+              .padding(.top, GradientChatStyle.topInset(for: index, in: entries))
               .id(entry.id)
               .accessibilityFocused($focusedEntryID, equals: entry.id)
               .background(GeometryReader { geometry in
@@ -309,7 +355,7 @@ struct GradientChatThread<Metadata: View, Actions: View, Footer: View>: View {
                                                 id: entry.id, position: position))
               .transition(.asymmetric(insertion: .identity, removal: reduceMotion ? .opacity : .modifier(
                 active: GradientChatExit(progress: 0), identity: GradientChatExit(progress: 1))
-                .animation(.easeIn(duration: 0.38))))
+                .animation(.easeIn(duration: 0.18))))
           }
         }
         .padding(.horizontal, GradientChatStyle.sideInset)
@@ -369,18 +415,31 @@ struct GradientChatThread<Metadata: View, Actions: View, Footer: View>: View {
   }
 }
 
+private struct BubbleContextMenu: ViewModifier {
+  let items: [ChatBubbleMenuItem]
+  func body(content: Content) -> some View {
+    if items.isEmpty {
+      content
+    } else {
+      content.contextMenu { ForEach(items) { item in Button(item.title) { item.run() } } }
+    }
+  }
+}
+
 private struct GradientChatExit: AnimatableModifier {
   var progress: CGFloat
   var animatableData: CGFloat { get { progress } set { progress = newValue } }
   func body(content: Content) -> some View {
-    content.opacity(progress).scaleEffect(1 + 0.12 * (1 - progress))
-      .blur(radius: 24 * (1 - progress))
+    // Exit retraces the entrance direction without the old 1.12 scale-up / 24px blur.
+    content.opacity(progress).scaleEffect(0.97 + 0.03 * progress)
+      .blur(radius: 4 * (1 - progress))
   }
 }
 
 private struct GradientChatRow<Metadata: View, Actions: View, Footer: View>: View {
   let entry: Entry
   let mine: Bool
+  let showsMetadata: Bool
   let unread: Bool
   let width: CGFloat
   let threadHeight: CGFloat
@@ -390,6 +449,8 @@ private struct GradientChatRow<Metadata: View, Actions: View, Footer: View>: Vie
   let sharedNamespace: Namespace.ID?
   let sharedID: String?
   let sharedSource: Bool
+  let hasFooter: Bool
+  let menuItems: [ChatBubbleMenuItem]
   let metadata: Metadata
   let actions: Actions
   let footer: Footer
@@ -400,29 +461,47 @@ private struct GradientChatRow<Metadata: View, Actions: View, Footer: View>: Vie
     HStack(spacing: 0) {
       if mine { Spacer(minLength: 0) }
       VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
-        HStack(alignment: .center, spacing: 4) {
-          if mine { Spacer(minLength: 0) }
-          if let open {
-            Button(action: open) { metadata }.buttonStyle(.plain)
-              .accessibilityLabel("标记发言已读")
-          } else { metadata }
-          if !mine { Spacer(minLength: 0) }
-          actions
-        }.frame(width: max(168, width))
+        if showsMetadata {
+          HStack(alignment: .center, spacing: 4) {
+            if mine { Spacer(minLength: 0) }
+            if let open {
+              Button(action: open) { metadata }.buttonStyle(.plain)
+                .accessibilityLabel("标记发言已读")
+            } else { metadata }
+            if !mine { Spacer(minLength: 0) }
+            actions
+          }.frame(width: max(168, width))
+        }
         GradientChatBody(text: entry.body, width: width - 2 * GradientChatStyle.horizontalPadding,
           mine: mine, selectable: open == nil,
           revealWords: arriving && !mine && entry.body.count > 80 && !reduceMotion)
           .padding(.horizontal, GradientChatStyle.horizontalPadding)
           .padding(.vertical, GradientChatStyle.verticalPadding)
           .frame(width: width, alignment: .leading)
+          .modifier(BubbleContextMenu(items: menuItems))
+          .overlay(alignment: .topLeading) {
+            if !showsMetadata {
+              // Always-visible compact action in the outer gutter beside the bubble. Placed via
+              // .overlay, it adds ZERO layout height/width to the row and never covers body text.
+              actions
+                .frame(width: 20, height: 20)
+                .scaleEffect(0.85)
+                .background(Circle().fill(Color(nsColor: PanelPalette.surface)))
+                .overlay(Circle().strokeBorder(Color(nsColor: PanelPalette.hairline), lineWidth: 0.75)
+                  .allowsHitTesting(false))
+                .offset(x: width + 2, y: 4)
+            }
+          }
           .background(GeometryReader { geometry in
-            GradientChatPaint(mine: mine,
+            GradientChatPaint(mine: mine, tintHex: entry.color,
               top: geometry.frame(in: .named(space)).minY, threadHeight: threadHeight,
               arrival: !arriving || visible ? 1 : 0, reduceMotion: reduceMotion)
           })
+          .overlay(RoundedRectangle(cornerRadius: GradientChatStyle.radius, style: .continuous)
+            .strokeBorder(Color(nsColor: PanelPalette.hairline)))
           .overlay(alignment: .topTrailing) {
             if unread {
-              Circle().fill(Color(nsColor: PanelPalette.accent)).frame(width: 6, height: 6)
+              Circle().fill(Color(nsColor: PanelPalette.accentText)).frame(width: 6, height: 6)
                 .offset(x: 1, y: -1).accessibilityLabel("未读").allowsHitTesting(false)
             }
           }
@@ -431,7 +510,9 @@ private struct GradientChatRow<Metadata: View, Actions: View, Footer: View>: Vie
                                              source: sharedSource))
           .modifier(GradientChatOpening(progress: !arriving || visible ? 1 : 0,
             enabled: arriving && !mine && entry.body.count > 80 && !reduceMotion))
-        footer.frame(maxWidth: max(168, width), alignment: mine ? .trailing : .leading)
+        if hasFooter {
+          footer.frame(maxWidth: max(168, width), alignment: mine ? .trailing : .leading)
+        }
       }.frame(width: max(168, width), alignment: mine ? .trailing : .leading)
       .modifier(GradientChatEntrance(progress: !arriving || visible ? 1 : 0,
                                      reduceMotion: reduceMotion))
@@ -441,8 +522,8 @@ private struct GradientChatRow<Metadata: View, Actions: View, Footer: View>: Vie
       .onAppear {
         guard arriving else { visible = true; return }
         let animation = !mine && entry.body.count > 80
-          ? Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.56) : GradientChatStyle.entrance
-        withAnimation(reduceMotion ? .easeOut(duration: 0.30) : animation) { visible = true }
+          ? Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.36) : GradientChatStyle.entrance
+        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : animation) { visible = true }
       }
       if !mine { Spacer(minLength: 0) }
     }
@@ -477,17 +558,17 @@ private struct GradientChatEntrance: AnimatableModifier {
   let reduceMotion: Bool
   var animatableData: CGFloat { get { progress } set { progress = newValue } }
   func body(content: Content) -> some View {
-    content.opacity(min(1, progress * 0.44 / 0.30))
-      .offset(y: reduceMotion ? 0 : -12 * (1 - progress))
-      .scaleEffect(reduceMotion ? 1 : 0.96 + 0.04 * progress, anchor: .topLeading)
-      .blur(radius: reduceMotion ? 0 : 16 * (1 - progress))
+      content.opacity(min(1, progress / 0.55))
+      .offset(y: reduceMotion ? 0 : -8 * (1 - progress))
+      .scaleEffect(reduceMotion ? 1 : 0.97 + 0.03 * progress, anchor: .topLeading)
+      .blur(radius: reduceMotion ? 0 : 8 * (1 - progress))
   }
 }
 
-/// RoundedRectangle's .circular style deliberately uses ordinary circular arcs.
-/// The gradient is sampled in thread coordinates across tail-free bubbles.
+/// Tail-free continuous-radius pastel-inspired bubbles translated to dark graphite.
 private struct GradientChatPaint: View, Animatable {
   let mine: Bool
+  var tintHex: String
   var top: CGFloat
   var threadHeight: CGFloat
   var arrival: CGFloat
@@ -496,22 +577,9 @@ private struct GradientChatPaint: View, Animatable {
     get { .init(top, .init(threadHeight, arrival)) }
     set { top = newValue.first; threadHeight = newValue.second.first; arrival = newValue.second.second }
   }
-  private var gradient: LinearGradient {
-    LinearGradient(stops: GradientChatStyle.stops, startPoint: .top, endPoint: .bottom)
-  }
   var body: some View {
-    GeometryReader { geometry in
-      let s = GradientChatStyle.scale
-      let travel = reduceMotion ? 0 : 40 * (1 - arrival)
-      ZStack(alignment: .topLeading) {
-        if mine {
-          gradient.frame(width: geometry.size.width + 30 * s, height: max(1, threadHeight))
-            .offset(x: -15 * s, y: -top - travel)
-        } else { GradientChatStyle.theirs }
-      }
-      .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
-      .mask(RoundedRectangle(cornerRadius: GradientChatStyle.radius, style: .circular))
-    }
+    RoundedRectangle(cornerRadius: GradientChatStyle.radius, style: .continuous)
+      .fill(Color(nsColor: mine ? GradientChatStyle.mineFill : GradientChatStyle.theirsFill(memberHex: tintHex)))
   }
 }
 
@@ -529,8 +597,8 @@ private struct GradientChatBody: View {
   @State private var finished = false
   var body: some View {
     SharedBody(text, font: GradientChatStyle.font,
-      color: mine ? .white : NSColor(srgbRed: 244 / 255, green: 244 / 255, blue: 245 / 255, alpha: 1),
-      selectable: selectable)
+      color: GradientChatStyle.bodyText,
+      selectable: selectable, highlightMentions: true)
       .frame(width: width, alignment: .leading)
       .opacity(revealWords && !finished ? 0 : 1)
       .overlay(alignment: .topLeading) {
@@ -571,7 +639,7 @@ private final class GradientWordArtwork {
   let fragments: [[CGRect]]
   init(text: String, width: CGFloat) {
     let layout = NativeTypography.layout(text, font: GradientChatStyle.font,
-      color: NSColor(srgbRed: 244 / 255, green: 244 / 255, blue: 245 / 255, alpha: 1), width: width)
+      color: GradientChatStyle.bodyText, width: width, mentionColor: PanelPalette.accentText)
     let bitmap = NSImage(size: CGSize(width: width, height: max(1, layout.size.height)))
     bitmap.lockFocusFlipped(true)
     layout.draw(at: .zero)

@@ -2,11 +2,13 @@
 import http from "node:http";
 import https from "node:https";
 import { readFile } from "node:fs/promises";
+import { Readable } from "node:stream";
 import { createHash, randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { createRoom, relayURL } from "../core/room.mjs";
 
 import { documentInfo, documentRoute, isRoomCode, makeRoomCode, maxDocumentBytes } from "../core/document-protocol.mjs";
+import { assetRoute, handleAssetRequest } from "../core/assets.mjs";
 import { validateBoard } from "./board.mjs";
 
 const secret = size => randomBytes(size).toString("base64url");
@@ -16,9 +18,71 @@ export async function serveRelay({ publicURL, bind = "127.0.0.1", port = 0, tls,
   ownerTimeout = 120000, maxRooms = 100, now = Date.now } = {}) {
   const origin = relayURL(publicURL), prefix = new URL(origin).pathname.replace(/\/$/, "");
   const rooms = new Map();
+  const maxAssetsPerRoom = 512, maxTotalStorageBytes = 4 * maxDocumentBytes;
   const ended = () => failure("房主已结束房间，或房间已过期。请索取新令牌", "ROOM_CLOSED", "invite");
   function sweep() {
-    for (const [id, room] of rooms) if (now() - room.seen > ownerTimeout) rooms.delete(id);
+    for (const [id, room] of rooms) if (now() - room.seen > ownerTimeout) {
+      releaseRoomStorage(room);
+      rooms.delete(id);
+    }
+  }
+  function releaseRoomStorage(room) {
+    room.assets?.clear();
+    room.assetBytes = 0;
+  }
+  function globalStorageUsed(extra = 0) {
+    let total = extra;
+    for (const r of rooms.values()) total += (r.document?.size ?? 0) + (r.assetBytes ?? 0);
+    return total;
+  }
+  async function serveAsset(req, res, id, hash, auth) {
+    let room = rooms.get(id);
+    if (room && now() - room.seen > ownerTimeout) {
+      releaseRoomStorage(room);
+      rooms.delete(id);
+      room = null;
+    }
+    const headers = {};
+    for (const key of ["authorization", "content-type", "content-length"]) if (req.headers[key]) headers[key] = req.headers[key];
+    const request = new Request(origin + req.url, {
+      method: req.method,
+      headers,
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : Readable.toWeb(req),
+      duplex: "half",
+    });
+    const authorized = !!room && !req.headers.origin &&
+      (req.method === "PUT" ? auth === room.ownerKey : req.method === "GET" ? auth === room.roomKey : auth === room.ownerKey || auth === room.roomKey);
+    const read = async h => (rooms.get(id) === room ? room.assets.get(h) ?? null : null);
+    const write = (h, bytes) => {
+      // Serialize per room; the synchronous commit section also makes cross-room
+      // global budget checks atomic on the single-threaded event loop.
+      const task = (room.assetQueue || Promise.resolve()).then(() => {
+        if (rooms.get(id) !== room || now() - room.seen > ownerTimeout)
+          throw Object.assign(Error("房间已结束或过期"), { status: 403 });
+        const prev = room.assets.get(h);
+        const delta = bytes.byteLength - (prev?.byteLength ?? 0);
+        if (!prev && room.assets.size >= maxAssetsPerRoom)
+          throw Object.assign(Error("房间资源条目数量超过上限"), { status: 413 });
+        const nextAssetBytes = (room.assetBytes || 0) + delta;
+        const roomUsed = (room.document?.size ?? 0) + nextAssetBytes;
+        if (roomUsed > maxDocumentBytes)
+          throw Object.assign(Error("房间文档与资源累计大小超过上限"), { status: 413 });
+        const deltaGlobal = nextAssetBytes - (room.assetBytes || 0);
+        if (globalStorageUsed(deltaGlobal) > maxTotalStorageBytes)
+          throw Object.assign(Error("中继资源与文档总存储预算已满"), { status: 413 });
+        // Commit manifest and incremental byte counters together (nothing fails after this).
+        room.assets.set(h, bytes);
+        room.assetBytes = nextAssetBytes;
+      });
+      room.assetQueue = task.catch(() => {});
+      return task;
+    };
+    const out = await handleAssetRequest({ request, hash, authorized, read, write });
+    const body = Buffer.from(await out.arrayBuffer());
+    const outHeaders = {};
+    out.headers.forEach((value, key) => { outHeaders[key] = value; });
+    res.writeHead(out.status, outHeaders);
+    res.end(body);
   }
   const handle = async (req, res) => {
     res.setHeader("Content-Type", "application/json;charset=utf-8");
@@ -29,6 +93,8 @@ export async function serveRelay({ publicURL, bind = "127.0.0.1", port = 0, tls,
         res.end(JSON.stringify({ service: "together-relay", protocolVersion: 1 })); return;
       }
       const auth = req.headers.authorization?.replace(/^Bearer /, "");
+      const asset = req.url.startsWith(prefix + "/") && assetRoute.exec(req.url.slice(prefix.length));
+      if (asset) { await serveAsset(req, res, asset[1], asset[2], auth); return; }
       const file = req.url.startsWith(prefix + "/") && documentRoute.exec(req.url.slice(prefix.length));
       if (file && !req.headers.origin) {
         const room = rooms.get(file[1]);
@@ -75,7 +141,7 @@ export async function serveRelay({ publicURL, bind = "127.0.0.1", port = 0, tls,
           do { code=makeRoomCode(); } while ([...rooms.values()].some(r=>r.code===code));
         }
         const token= "AT2." + Buffer.from(JSON.stringify({ origin, room: id, key: room.roomKey })).toString("base64url");
-        rooms.set(id,{...room,ownerKey,seen:now(),ownerSession:null,code,document,token});
+        rooms.set(id,{...room,ownerKey,seen:now(),ownerSession:null,code,document,token,assets:new Map(),assetBytes:0});
         result={token,ownerKey,...(code?{code}:{})};
       } else if (req.url===prefix+"/together/v1" && body.op==="resolve") {
         const found=isRoomCode(body.code) && [...rooms.values()].find(r=>r.code===body.code && r.bytes);
@@ -88,6 +154,7 @@ export async function serveRelay({ publicURL, bind = "127.0.0.1", port = 0, tls,
         if (!room) throw ended();
         if (body.op === "destroy") {
           if (auth !== room.ownerKey) throw Error("仅房主可以结束房间");
+          releaseRoomStorage(room);
           rooms.delete(path[1]); result = { ok: true };
         } else {
           if (body.ownerKey !== undefined && (body.op !== "join" || body.ownerKey !== room.ownerKey || room.ownerSession))
@@ -95,7 +162,7 @@ export async function serveRelay({ publicURL, bind = "127.0.0.1", port = 0, tls,
           result = room.handle(body, auth);
           if (body.op === "join" && body.ownerKey === room.ownerKey) room.ownerSession = result.key;
           if (auth === room.ownerSession || (body.op === "join" && body.ownerKey === room.ownerKey)) room.seen = now();
-          if (body.op === "leave" && auth === room.ownerSession) rooms.delete(path[1]);
+          if (body.op === "leave" && auth === room.ownerSession) { releaseRoomStorage(room); rooms.delete(path[1]); }
         }
       }
       res.end(JSON.stringify(result));

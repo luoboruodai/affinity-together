@@ -66,6 +66,51 @@ function run(request) {
       console.log(marker + JSON.stringify({ok:true, value:[...new Set(names)].sort()}));
       return;
     }
+    if (request.action === 'documentFonts') {
+      // Read-only scan of font families used by text nodes in the current document.
+      // Never writes commands, never touches font files, degrades safely to [].
+      try {
+        const doc = Document.current;
+        if (!doc) { console.log(marker + JSON.stringify({ok:true, value:[]})); return; }
+        const names = new Set();
+        const stack = [];
+        try { for (const spread of doc.spreads.toArray()) stack.push({ node: spread, depth: 0 }); }
+        catch { if (doc.currentSpread) stack.push({ node: doc.currentSpread, depth: 0 }); }
+        let visited = 0, totalRuns = 0;
+        while (stack.length && visited < 20000 && totalRuns < 60000) {
+          const item = stack.pop(), node = item.node;
+          if (!node) continue;
+          visited++;
+          let children = [];
+          try { children = node.children.toArray(); } catch {}
+          for (let i = children.length - 1; i >= 0; i--) {
+            if (item.depth < 64) stack.push({ node: children[i], depth: item.depth + 1 });
+          }
+          try {
+            const type = String(node[Symbol.toStringTag] || '');
+            if (node.isTextNode || type.endsWith('TextNode')) {
+              const story = node.story || (node.storyInterface ? node.storyInterface.story : null);
+              const length = story ? Number(story.length) : 0;
+              if (story && Number.isFinite(length) && length > 0) {
+                let pos = 0, runs = 0;
+                while (pos < length && runs++ < 20000 && totalRuns++ < 60000) {
+                  const runEnd = Number(story.getGlyphAttsRunEnd(pos, length));
+                  const atts = story.getGlyphAtts(pos);
+                  const font = atts ? atts.font : null;
+                  const name = font ? String(font.familyName || '') : '';
+                  if (name.trim() && name.length <= 200 && names.size < 2000) names.add(name);
+                  pos = Number.isFinite(runEnd) && runEnd > pos ? runEnd : length;
+                }
+              }
+            }
+          } catch {}
+        }
+        console.log(marker + JSON.stringify({ok:true, value:[...names].sort()}));
+      } catch {
+        console.log(marker + JSON.stringify({ok:true, value:[]}));
+      }
+      return;
+    }
     if (request.action === 'directory') {
       const { Application } = require('/application.js');
       console.log(marker + JSON.stringify({ok:true, value:Application.userDesktopPath}));

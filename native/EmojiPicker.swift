@@ -89,9 +89,10 @@ struct EmojiPickerView: View {
 
   private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 8)
   private let recentKey = "TogetherRecentEmoji"
-  private let accent = Color(nsColor: PanelPalette.accent)
-  private let background = Color(nsColor: PanelPalette.background)
-  private let field = Color(nsColor: PanelPalette.field)
+  private let accent = Color(nsColor: PanelPalette.accentText)
+  private let accentFill = Color(nsColor: PanelPalette.accentFill)
+  private let background = Color(nsColor: PanelPalette.surface)
+  private let field = Color(nsColor: PanelPalette.raised)
 
   @State private var query = ""
   @State private var activeTab = "smileys"
@@ -177,7 +178,7 @@ struct EmojiPickerView: View {
         }
       }
 
-      Divider().overlay(Color.primary.opacity(0.12))
+      Divider().overlay(Color(nsColor: PanelPalette.hairline))
       categoryBar
 
       HStack(spacing: 8) {
@@ -192,7 +193,8 @@ struct EmojiPickerView: View {
     .padding(10)
     .frame(width: 296)
     .background(background)
-    .preferredColorScheme(.dark)
+    .preferredColorScheme(.light)
+    .environment(\.colorScheme, .light)
     .onAppear { searchFocus = true; hovered = flatItems.first }
   }
 
@@ -201,6 +203,7 @@ struct EmojiPickerView: View {
       Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(Color(nsColor: PanelPalette.secondary))
       TextField("搜索表情…", text: $query)
         .textFieldStyle(.plain).font(.system(size: 12))
+        .foregroundStyle(Color(nsColor: PanelPalette.ink))
         .focused($searchFocus)
         .onSubmit {
           if let first = flatItems.first { choose(first.emoji) }
@@ -227,7 +230,7 @@ struct EmojiPickerView: View {
       Text(item.emoji).font(.system(size: 19))
         .frame(width: 28, height: 28)
         .background(
-          isHighlighted || isHovered ? accent.opacity(0.24) : Color.clear,
+          isHighlighted || isHovered ? accentFill : Color.clear,
           in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .overlay(
           RoundedRectangle(cornerRadius: 6, style: .continuous)

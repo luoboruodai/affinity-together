@@ -174,7 +174,7 @@ final class Ink: NSView {
     guard alpha > 0, let ctx = NSGraphicsContext.current?.cgContext else { return }
     let limit = max(1, min(bounds.width - 16, 280) - 16)
     let text = NSAttributedString(string: action.text, attributes: [
-      .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.white])
+      .font: NSFont.systemFont(ofSize: 11), .foregroundColor: PanelPalette.ink])
     let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
     let measured = text.boundingRect(with: .init(width: limit, height: .greatestFiniteMagnitude), options: options)
     let width = min(limit, ceil(measured.width)) + 16
@@ -196,8 +196,13 @@ final class Ink: NSView {
       ctx.scaleBy(x: scale, y: scale)
       ctx.translateBy(x: -rect.minX, y: -rect.minY)
     }
-    ctx.setFillColor(PanelPalette.raised.cgColor)
-    ctx.addPath(PanelGeometry.path(rect, radius: PanelGeometry.badge)); ctx.fillPath()
+    ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 8, color: NSColor.black.withAlphaComponent(0.12).cgColor)
+    ctx.setFillColor(PanelPalette.surface.cgColor)
+    let bubblePath = PanelGeometry.path(rect, radius: PanelGeometry.badge)
+    ctx.addPath(bubblePath); ctx.fillPath()
+    ctx.setShadow(offset: .zero, blur: 0, color: nil)
+    ctx.setStrokeColor(PanelPalette.hairline.cgColor); ctx.setLineWidth(1)
+    ctx.addPath(PanelGeometry.path(rect.insetBy(dx: 0.5, dy: 0.5), radius: PanelGeometry.badge)); ctx.strokePath()
     ctx.clip(to: rect)
     text.draw(with: rect.insetBy(dx: 8, dy: 4), options: options)
     ctx.restoreGState()
@@ -313,22 +318,26 @@ final class PickView: NSView {
     if let first, let window {
       let pt = window.convertPoint(fromScreen: first)
       let r = NSRect(x: pt.x - 5, y: pt.y - 5, width: 10, height: 10)
-      NSColor.systemBlue.setFill()
+      PanelPalette.accentText.setFill()
       NSBezierPath(ovalIn: r).fill()
     }
     NSColor.black.withAlphaComponent(0.12).setFill()
     bounds.fill()
     let text = instruction ?? (first == nil ? "点跨页左上角　Esc 取消" : "点跨页右下角　Esc 取消")
     let a: [NSAttributedString.Key: Any] = [
-      .font: NSFont.systemFont(ofSize: 16, weight: .semibold), .foregroundColor: NSColor.white,
+      .font: NSFont.systemFont(ofSize: 16, weight: .semibold), .foregroundColor: PanelPalette.ink,
     ]
     let s = (text as NSString).size(withAttributes: a)
     let r = NSRect(
       x: max(16, bounds.midX - s.width / 2 - 20), y: max(16, bounds.maxY - 96), width: min(max(1, bounds.width - 32), s.width + 40), height: 44)
     if let context = NSGraphicsContext.current?.cgContext {
-      context.setFillColor(NSColor.black.withAlphaComponent(0.85).cgColor)
-      context.addPath(PanelGeometry.path(r, radius: PanelGeometry.surface))
+      context.setShadow(offset: CGSize(width: 0, height: -4), blur: 14, color: NSColor.black.withAlphaComponent(0.16).cgColor)
+      context.setFillColor(PanelPalette.surface.cgColor)
+      context.addPath(PanelGeometry.path(r, radius: 16))
       context.fillPath()
+      context.setShadow(offset: .zero, blur: 0, color: nil)
+      context.setStrokeColor(PanelPalette.hairline.cgColor); context.setLineWidth(1)
+      context.addPath(PanelGeometry.path(r.insetBy(dx: 0.5, dy: 0.5), radius: 16)); context.strokePath()
     }
     (text as NSString).draw(
       at: NSPoint(x: r.minX + 20, y: r.midY - s.height / 2), withAttributes: a)
@@ -396,9 +405,11 @@ final class Overlay {
     background.frame = CGRect(origin: .zero, size: size)
     background.material = .toolTip
     background.state = .active
-    background.appearance = NSAppearance(named: .darkAqua)
+    background.appearance = NSAppearance(named: .aqua)
     background.wantsLayer = true
-    background.layer?.cornerRadius = PanelGeometry.surface
+    background.layer?.borderWidth = 1
+    background.layer?.borderColor = PanelPalette.hairline.cgColor
+    background.layer?.cornerRadius = 16
     background.layer?.cornerCurve = .continuous
     background.layer?.masksToBounds = true
     label.frame = background.bounds.insetBy(dx: 8, dy: 4)
@@ -465,6 +476,7 @@ final class Overlay {
     interaction?(active)
   }
   func clear(_ hint: String) {
+    appliedFitZoom = nil
     setInteraction(false)
     placeAfterAlignment = false
     updateTagHelp(nil)
@@ -486,7 +498,32 @@ final class Overlay {
     }
     onChange?(hint)
   }
+  private(set) var appliedFitZoom: CGFloat?
+  /// Applies a fitted full-spread frame in AppKit global screen coordinates.
+  /// Keeps manual `calibrate()` untouched and reuses the same panel/pins display path.
+  func applyFitMapping(_ r: CGRect, zoom: CGFloat) {
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in self?.applyFitMapping(r, zoom: zoom) }
+      return
+    }
+    guard r.minX.isFinite, r.minY.isFinite, r.width.isFinite, r.height.isFinite,
+      r.width > 25, r.height > 25, zoom.isFinite, zoom > 0 else {
+      onChange?("自动对齐矩形无效，请改用两点手动对齐")
+      return
+    }
+    // Always tear down the previous panel before attach() allocates a new NSPanel —
+    // even when the fitted rect is unchanged, otherwise the old window leaks on WindowServer.
+    updateTagHelp(nil)
+    panel?.orderOut(nil)
+    panel = nil
+    picker?.orderOut(nil)
+    picker = nil
+    attach(r.standardized)
+    appliedFitZoom = zoom
+    onChange?("已自动识别对齐 · 缩放 \(Int(zoom.rounded()))% · \(Int(r.width.rounded())) × \(Int(r.height.rounded())) pt")
+  }
   func calibrate() {
+    appliedFitZoom = nil
     clear("正在对齐跨页")
     guard available,
       let app = NSRunningApplication.runningApplications(withBundleIdentifier: affinityID).first
@@ -604,7 +641,7 @@ final class Overlay {
     // must use the same frame as the visible ink on this display.
     rect = p.frame
     panel = p
-    onChange?("画布尺寸 \(Int(r.width.rounded())) × \(Int(r.height.rounded())) pt。缩放或平移后请重新对齐。")
+    onChange?("画布尺寸 \(Int(r.width.rounded())) × \(Int(r.height.rounded())) pt")
     tick()
   }
   func tick() {

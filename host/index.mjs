@@ -3,6 +3,7 @@ import nodePath from 'node:path';
 import { open } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { scriptFor } from './script.mjs';
+import { maxAssetBytes } from '../core/assets.mjs';
 const require = createRequire(import.meta.url);
 const { AffinityMCP, toolText } = require('./affinity-mcp.cjs');
 
@@ -138,6 +139,61 @@ export function createHost({ url, requestTimeout = 15000 } = {}) {
         const list = await execute({ action: 'listFonts' });
         fontCache = Array.isArray(list) ? list.filter(n => typeof n === 'string') : [];
         return [...fontCache];
+      });
+    },
+    documentFonts() {
+      // Read-only: family names used by current-document text layers. Safe [] on
+      // any transport/SDK shortfall; never returns font files or mutates document.
+      return enqueue(async () => {
+        try {
+          await connect();
+          const list = await execute({ action: 'documentFonts' });
+          if (!Array.isArray(list)) return [];
+          return [...new Set(list.filter(name => typeof name === 'string' && name.trim() && name.length <= 80))].sort();
+        } catch {
+          return [];
+        }
+      });
+    },
+    captureAssetLayer(layerId) {
+      // Read-only capture using render_spread. Verifies bound snapshot/layer
+      // identity before and after rendering. Returns scope:'spread' honestly and
+      // leaves sending/uploading to explicit caller action.
+      if (typeof layerId !== 'string' || !layerId || layerId.length > 200)
+        return Promise.reject(error('INVALID_REQUEST', 'captureAssetLayer requires a bound layerId'));
+      return enqueue(async () => {
+        if (!binding || !binding.raw.documentId) throw error('DOCUMENT_CHANGED', 'Snapshot the bound document first');
+        if (![...binding.ids.values()].includes(layerId)) throw error('LAYER_CHANGED', 'Layer binding expired; refresh before capturing');
+        await connect();
+        if (!client.tools.includes('render_spread'))
+          throw error('CAPABILITY_UNAVAILABLE', '当前连接不支持 render_spread，无法只读捕获图层资源');
+        const before = await execute({ action: 'snapshot' });
+        if (before.documentId !== binding.raw.documentId || before.spreadIndex !== binding.raw.spreadIndex)
+          throw error('DOCUMENT_CHANGED', '当前文档或跨页已切换，请刷新后重试捕获');
+        if (before.guard !== binding.raw.guard)
+          throw error('STALE_SNAPSHOT', '文档在快照后已更改，请刷新后再捕获资源');
+        let rendered;
+        try {
+          rendered = await client.callTool('render_spread', {
+            document_session_uuid: before.documentId, spread_index: before.spreadIndex
+          });
+        } catch (cause) {
+          throw error('CAPABILITY_UNAVAILABLE', '只读渲染跨页预览失败：' + cause.message);
+        }
+        const after = await execute({ action: 'snapshot' });
+        if (after.documentId !== before.documentId || after.spreadIndex !== before.spreadIndex)
+          throw error('DOCUMENT_CHANGED', '渲染期间文档或跨页已切换，已丢弃捕获结果');
+        if (after.guard !== before.guard)
+          throw error('STALE_SNAPSHOT', '渲染期间文档发生变化，已丢弃不匹配的捕获结果');
+        const candidate = rendered?.content?.find(item => item?.type === 'image' &&
+          ['image/png', 'image/jpeg'].includes(item?.mimeType) && typeof item.data === 'string' &&
+          item.data.length <= Math.ceil(maxAssetBytes / 3) * 4 + 8);
+        if (!candidate) throw error('CAPABILITY_UNAVAILABLE', 'render_spread 未返回可用的 PNG/JPEG 图像');
+        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(candidate.data)) throw error('HOST_PROTOCOL_ERROR', '渲染返回了无效的 base64 数据');
+        const bytes = new Uint8Array(Buffer.from(candidate.data, 'base64'));
+        if (!bytes.byteLength || bytes.byteLength > maxAssetBytes)
+          throw error('ASSET_TOO_LARGE', '捕获资源为空或超过 8 MiB 上限');
+        return { bytes, mime: candidate.mimeType, scope: 'spread' };
       });
     },
     exportDocument(path, documentId) {

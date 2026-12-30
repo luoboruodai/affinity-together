@@ -64,6 +64,8 @@ const (
 	infoTextID
 	infoActionID
 	infoCloseID
+	replyCancelID
+	typingID
 )
 
 type postIntent struct {
@@ -71,13 +73,13 @@ type postIntent struct {
 	msg            map[string]any
 }
 type panel struct {
-	h                                                                uintptr
-	controls                                                         map[int]uintptr
-	bridge                                                           coreBridge
-	cvs                                                              *canvas
+	h                                                                             uintptr
+	controls                                                                      map[int]uintptr
+	bridge                                                                        coreBridge
+	cvs                                                                           *canvas
 	ready, joined, joining, busy, leaving, owner, closed, recovering, stateLoaded bool
 	me, token, title, status, issue, stage, tab, notice                           string
-	spectator                                                      bool
+	spectator                                                                     bool
 	transferLoaded, transferTotal, transferETA                                    int
 	thread                                                                        int
 	point                                                                         map[string]any
@@ -103,12 +105,33 @@ type panel struct {
 	historyIDs                                                                    []int
 	initialAlignment                                                              bool
 	noticeStarted                                                                 time.Time
-	listOriginal                                                     uintptr
-	editOriginals                                                    map[uintptr]uintptr
-	editHints                                                        map[uintptr]string
-	suppress                                                         bool
-	reduceMotion                                                     bool
+	listOriginal                                                                  uintptr
+	editOriginals                                                                 map[uintptr]uintptr
+	editHints                                                                     map[uintptr]string
+	suppress                                                                      bool
+	reduceMotion                                                                  bool
+	hotbox                                                                        bool
+	replyTarget                                                                   int
+	lastActivityText                                                              string
 }
+
+// applyCreamPalette rebinds shared Win32 color vars (declared in winapi_windows.go,
+// outside S4 write scope) to the warm-cream + sage CONTRACT tokens.
+func applyCreamPalette() {
+	bg = cCanvas
+	fieldBg = cSurface
+	inputBg = cSurface
+	fieldEdge = cHairline
+	dividerBg = cHairline
+	cardBorder = cHairline
+	chipBg = cRaised
+	chipMineBg = cMineChip
+	ink = cInk
+	muted = cMuted
+	accent = cAccentText
+}
+
+func init() { applyCreamPalette() }
 
 var ui = panel{joining: true, tab: "comments", controls: map[int]uintptr{}, drafts: map[string]string{}, failures: map[string]*postIntent{}, errors: map[string]string{}, reactions: map[string]map[string]any{}}
 
@@ -151,13 +174,13 @@ func (p *panel) init() {
 	for _, c := range []struct {
 		id   int
 		name string
-	}{{joinID, "加入房间"}, {createID, "创建房间"}, {submitID, "加入房间"}, {cancelID, "取消"}, {inviteID, "＋"}, {alignID, "对齐画布"}, {commentsID, "评论"}, {chatID, "发言"}, {activityID, "动态"}, {sendID, "发送"}, {leaveID, "离开房间"}, {backID, "返回"}, {markID, "画布选点"}, {reactionID, "表情"}, {retryID, "重试"}, {membersID, "在线成员"}, {historyID, "回复提醒"}, {roomMenuID, "房间菜单"}, {statusID, ""}, {historyCloseID, "收起回复提醒"}, {toastID, "已复制房间令牌"}, {noticeFirstID, ""}, {noticeSecondID, ""}, {noticeThirdID, ""}, {noticeCloseFirstID, "收起这条提醒"}, {noticeCloseSecondID, "收起这条提醒"}, {noticeCloseThirdID, "收起这条提醒"}, {infoActionID, "检查并恢复"}, {infoCloseID, "关闭提示"}} {
+	}{{joinID, "加入房间"}, {createID, "创建房间"}, {submitID, "加入房间"}, {cancelID, "取消"}, {inviteID, "＋"}, {alignID, "对齐画布"}, {commentsID, "评论"}, {chatID, "发言"}, {activityID, "动态"}, {sendID, "发送"}, {leaveID, "离开房间"}, {backID, "返回"}, {markID, "画布选点"}, {reactionID, "表情"}, {retryID, "重试"}, {membersID, "在线成员"}, {historyID, "回复提醒"}, {roomMenuID, "房间菜单"}, {statusID, ""}, {historyCloseID, "收起回复提醒"}, {toastID, "已复制房间令牌"}, {noticeFirstID, ""}, {noticeSecondID, ""}, {noticeThirdID, ""}, {noticeCloseFirstID, "收起这条提醒"}, {noticeCloseSecondID, "收起这条提醒"}, {noticeCloseThirdID, "收起这条提醒"}, {infoActionID, "检查并恢复"}, {infoCloseID, "关闭提示"}, {replyCancelID, "取消"}} {
 		p.add(c.id, "BUTTON", c.name, 0x1000b)
 	}
 	for _, c := range []struct {
 		id int
 		t  string
-	}{{titleID, "Together"}, {nameLabel, "你的名字"}, {tokenLabel, "邀请令牌"}, {onlineCountID, ""}, {historySurfaceID, ""}, {historyTitleID, "回复提醒"}, {lobbyHelpID, ""}, {emptyID, ""}, {infoSurfaceID, ""}, {infoTextID, ""}} {
+	}{{titleID, "Together"}, {nameLabel, "你的名字"}, {tokenLabel, "邀请令牌"}, {onlineCountID, ""}, {historySurfaceID, ""}, {historyTitleID, "回复提醒"}, {lobbyHelpID, ""}, {emptyID, ""}, {infoSurfaceID, ""}, {infoTextID, ""}, {typingID, ""}} {
 		p.add(c.id, "STATIC", c.t, 0x80)
 	}
 	p.editOriginals = map[uintptr]uintptr{}
@@ -184,6 +207,8 @@ func (p *panel) init() {
 	p.failedReactions = map[string]map[string]any{}
 	send(p.controls[titleID], 0x30, headingFont, 1)
 	send(p.controls[onlineCountID], 0x30, smallFont, 1)
+	send(p.controls[replyCancelID], 0x30, smallFont, 1)
+	send(p.controls[typingID], 0x30, smallFont, 1)
 	p.cvs = newCanvas(p.bridge.send, func(id int) {
 		p.openThread(id)
 		ui32.NewProc("ShowWindow").Call(p.h, 9)
@@ -197,6 +222,13 @@ func (p *panel) init() {
 	})
 	p.cvs.setPanelWindow(p.h)
 	p.bridge.window = p.h
+	// Hotbox v6 isolation: only when resources/hotbox-v6 marker sits next to Together.exe.
+	// Sets TOGETHER_COPY_FOLDER on this process before bridge.start() snapshots os.Environ()
+	// (buildProxyEnv preserves existing env), so Node writes Hotbox copies to a separate folder.
+	p.hotbox = applyHotboxIsolation()
+	if p.hotbox {
+		setText(p.h, "Affinity Together Hotbox v6")
+	}
 	if e := p.bridge.start(); e != nil {
 		p.issue = "无法启动协作服务。请完整解压 Together 后重新打开。"
 	}
@@ -209,10 +241,7 @@ func (p *panel) readMotionPreference() {
 	p.reduceMotion = ok != 0 && animations == 0
 }
 func (p *panel) key() string {
-	if p.thread > 0 {
-		return fmt.Sprintf("thread-%d", p.thread)
-	}
-	return p.tab
+	return draftKeyFor(p.tab, p.thread, p.replyTarget)
 }
 func (p *panel) setEditHint(id int, hint string) {
 	h := p.controls[id]
@@ -226,17 +255,80 @@ func (p *panel) setEditHint(id int, hint string) {
 	send(h, 0x1501, 1, addr(ptr(hint)))
 	invalidate(h)
 }
+func (p *panel) replyAuthorName() string {
+	for _, e := range p.entries {
+		if num(e, "id") == p.replyTarget {
+			return str(e, "name")
+		}
+	}
+	return ""
+}
 func (p *panel) switchDraft() {
 	p.suppress = true
 	setText(p.controls[draftID], p.drafts[p.key()])
-	placeholder := "向房间发言…"
-	if p.thread > 0 {
-		placeholder = "写回复…"
-	} else if p.tab == "comments" {
-		placeholder = "写评论…"
-	}
+	placeholder := composerPlaceholder(p.tab, p.thread, p.replyTarget, p.replyAuthorName())
 	p.setEditHint(draftID, placeholder)
 	p.suppress = false
+}
+
+// bindInlineReply binds the bottom composer to a root comment without opening a
+// subpage (F16: thread stays 0), then focuses the draft input.
+func (p *panel) bindInlineReply(rootID int) {
+	target, _ := inlineReplyBinding(p.tab, p.thread, rootID)
+	if target == 0 || p.closed || p.leaving {
+		return
+	}
+	if p.drafts == nil {
+		p.drafts = map[string]string{}
+	}
+	curText := p.drafts[p.key()]
+	if edit := p.controls[draftID]; edit != 0 && !p.suppress {
+		curText = getText(edit)
+	}
+	// Save current draft under its OLD key before changing replyTarget.
+	applyInlineTarget(p.drafts, p.tab, p.thread, p.replyTarget, target, curText)
+	p.replyTarget = target
+	p.issue = ""
+	p.switchDraft()
+	p.render(true)
+	if edit := p.controls[draftID]; edit != 0 {
+		ui32.NewProc("SetFocus").Call(edit)
+		u16, _ := syscall.UTF16FromString(getText(edit))
+		n := len(u16) - 1
+		send(edit, 0xB1, uintptr(n), uintptr(n)) // EM_SETSEL caret to end
+	}
+}
+
+func (p *panel) clearInlineReply() {
+	if p.replyTarget == 0 {
+		return
+	}
+	// Save inline draft under inline-<id> before restoring normal comments draft.
+	if p.drafts == nil {
+		p.drafts = map[string]string{}
+	}
+	curText := p.drafts[p.key()]
+	if edit := p.controls[draftID]; edit != 0 && !p.suppress {
+		curText = getText(edit)
+	}
+	applyInlineTarget(p.drafts, p.tab, p.thread, p.replyTarget, 0, curText)
+	p.replyTarget = 0
+	p.switchDraft()
+	p.render(true)
+	if edit := p.controls[draftID]; edit != 0 {
+		ui32.NewProc("SetFocus").Call(edit)
+	}
+}
+
+func (p *panel) activityLineText() string {
+	if !p.joined || p.closed {
+		return ""
+	}
+	return peerActivityText(p.peers, p.me)
+}
+
+func (p *panel) composerTopY(winH int32) int32 {
+	return computeComposerTop(winH, p.tab, p.thread, p.replyTarget, p.activityLineText() != "", dpi)
 }
 func (p *panel) tell(t string) {
 	p.notice = t
@@ -269,7 +361,11 @@ func (p *panel) post() {
 		return
 	}
 	kind := "chat"
-	if p.thread > 0 {
+	replyTarget := p.thread
+	if replyTarget == 0 && p.tab == "comments" {
+		replyTarget = p.replyTarget
+	}
+	if replyTarget > 0 {
 		kind = "reply"
 	} else if p.tab == "comments" {
 		kind = "comment"
@@ -283,8 +379,8 @@ func (p *panel) post() {
 	if old == nil || old.text != text {
 		req := newID()
 		m := map[string]any{"op": "say", "kind": kind, "text": text, "requestId": req}
-		if p.thread > 0 {
-			m["target"] = p.thread
+		if replyTarget > 0 {
+			m["target"] = replyTarget
 		}
 		if kind == "comment" && p.point != nil {
 			m["at"] = p.point
@@ -365,6 +461,7 @@ func (p *panel) action(id int) {
 		p.saveViewport()
 		p.historyOpen = false
 		p.thread = 0
+		p.replyTarget = 0
 		p.cvs.activeThread(0)
 		if id != backID {
 			p.tab = map[int]string{commentsID: "comments", chatID: "chat", activityID: "activity"}[id]
@@ -372,6 +469,8 @@ func (p *panel) action(id int) {
 		p.issue = ""
 		p.switchDraft()
 		p.render(true)
+	case replyCancelID:
+		p.clearInlineReply()
 	case sendID:
 		p.post()
 	case markID:
@@ -381,11 +480,12 @@ func (p *panel) action(id int) {
 		if i >= 0 && i < len(p.display) && p.thread == 0 && p.tab != "activity" {
 			id := num(p.display[i], "id")
 			if p.tab == "chat" {
-				// Clicking a chat message marks it read without jumping into a sub-thread.
+				// Clicking a chat message marks it read without jumping (F15/F16).
 				p.markThreadRead(id)
 				invalidate(p.controls[listID])
 			} else {
-				p.openThread(id)
+				// Keyboard/double-click on a comment also only binds inline reply.
+				p.bindInlineReply(id)
 			}
 		}
 	case reactionID:
@@ -426,8 +526,15 @@ func (p *panel) confirmExit() bool {
 func (p *panel) memberMenu() {
 	menu, _, _ := ui32.NewProc("CreatePopupMenu").Call()
 	defer ui32.NewProc("DestroyMenu").Call(menu)
+	if vw := versionMismatchWarning(p.localAffinityVersion(), p.peers, p.me); vw != "" {
+		ui32.NewProc("AppendMenuW").Call(menu, 0x1, 0, addr(ptr(strings.ReplaceAll(vw, "&", "&&")))) // MF_GRAYED header
+		ui32.NewProc("AppendMenuW").Call(menu, 0x800, 0, 0)                                          // MF_SEPARATOR
+	}
 	for i, person := range p.peers {
 		text := str(person, "name")
+		if ver := peerAffinityVersionText(person["affinityVersion"]); ver != "" {
+			text += " · v" + ver
+		}
 		if activity := str(person, "action"); activity != "" {
 			text += "　" + activity
 		}
@@ -567,14 +674,24 @@ func (p *panel) update(m map[string]any) {
 		if item := p.pending; item != nil && item.req == id {
 			delete(p.failures, item.key)
 			delete(p.errors, item.key)
-			if strings.TrimSpace(p.drafts[item.key]) == item.text {
-				delete(p.drafts, item.key)
-				if p.key() == item.key {
-					p.switchDraft()
-				}
+			currentKey := p.key()
+			itemKind, itemTarget := "", 0
+			if item.msg != nil {
+				itemKind = str(item.msg, "kind")
+				itemTarget = num(item.msg, "target")
 			}
-			if item.key == "comments" {
+			dec := decideSentCleanup(item.key, itemKind, item.text, itemTarget, currentKey, p.drafts[item.key], p.replyTarget)
+			if dec.ClearDraft {
+				delete(p.drafts, item.key)
+			}
+			if dec.ClearInline {
+				p.replyTarget = 0
+			}
+			if dec.ClearPoint {
 				p.point = nil
+			}
+			if dec.SwitchEditor {
+				p.switchDraft()
 			}
 			p.pending = nil
 			if waitProfile == "full" {
@@ -638,6 +755,7 @@ func (p *panel) update(m map[string]any) {
 		p.owner = false
 		p.closed = false
 		p.thread = 0
+		p.replyTarget = 0
 		p.point = nil
 		p.pending = nil
 		p.reactionFail = nil
@@ -732,6 +850,12 @@ func (p *panel) waitText() string {
 	if p.notice != "已复制房间令牌" && time.Now().Before(p.noticeUntil) {
 		return p.notice
 	}
+	if p.spectator {
+		return spectatorStatusText(true)
+	}
+	if vw := versionMismatchWarning(p.localAffinityVersion(), p.peers, p.me); vw != "" {
+		return vw
+	}
 	if waitProfile == "full" && p.stage != "" {
 		return p.stage
 	}
@@ -747,7 +871,7 @@ func (p *panel) waitText() string {
 	return ""
 }
 func (p *panel) refresh() {
-	if p.initialAlignment && p.joined && p.cvs != nil && p.cvs.available && p.cvs.findHost() != 0 {
+	if p.initialAlignment && p.joined && !p.spectator && p.cvs != nil && p.cvs.available && p.cvs.findHost() != 0 {
 		p.initialAlignment = false
 		p.cvs.calibrate()
 	}
@@ -778,14 +902,16 @@ func (p *panel) refresh() {
 		if ok {
 			aligned = "已对齐"
 		}
-		if !ok && strings.HasPrefix(hint, "请打开 Windows") && p.issue == "" {
+		if !p.spectator && !ok && strings.HasPrefix(hint, "请打开 Windows") && p.issue == "" {
 			p.issue = hint
 		}
 		if p.leaving && waitProfile != "full" {
 			aligned = "正在离开"
 		}
 		p.text(alignID, aligned)
-		if p.status != "" {
+		if p.spectator {
+			aligned = "仅聊天"
+		} else if p.status != "" {
 			aligned = "同步暂停"
 		} else if p.issue != "" {
 			aligned = "连接提示"
@@ -794,13 +920,19 @@ func (p *panel) refresh() {
 		}
 		p.text(alignID, aligned)
 		active := !p.closed && !p.leaving
-		enabled(p.controls[sendID], active && p.pending == nil && strings.TrimSpace(getText(p.controls[draftID])) != "" && (p.tab != "comments" || p.thread > 0 || len(p.selected) > 0 || p.point != nil))
+		enabled(p.controls[sendID], active && p.pending == nil && strings.TrimSpace(getText(p.controls[draftID])) != "" && (p.tab != "comments" || p.thread > 0 || p.replyTarget > 0 || len(p.selected) > 0 || p.point != nil))
 		enabled(p.controls[reactionID], active)
 		enabled(p.controls[leaveID], !p.leaving)
 		if p.tab != "comments" || p.thread > 0 {
 			show(p.controls[statusID], p.waitText() != "")
 		}
 		p.noteRead()
+		actText := p.activityLineText()
+		if actText != p.lastActivityText {
+			p.lastActivityText = actText
+			p.render(true)
+			return
+		}
 		p.layoutFeedback()
 		if len(p.display) == 0 {
 			if !p.stateLoaded && time.Since(p.joinedAt) >= 300*time.Millisecond {
@@ -852,7 +984,11 @@ func (p *panel) render(force bool) {
 	}
 	if !p.joined {
 		loc(titleID, gap, dpi(20), full, dpi(38))
-		p.text(titleID, "Together")
+		if p.hotbox {
+			p.text(titleID, "Together · Hotbox v6")
+		} else {
+			p.text(titleID, "Together")
+		}
 		send(p.controls[titleID], 0x30, headingFont, 1)
 		send(p.controls[onlineCountID], 0x30, smallFont, 1)
 		loc(joinID, gap, dpi(74), dpi(64), dpi(32))
@@ -909,40 +1045,39 @@ func (p *panel) render(force bool) {
 			loc(chatID, gap+dpi(56), dpi(96), dpi(42), dpi(36))
 			loc(activityID, gap+dpi(112), dpi(96), dpi(42), dpi(36))
 		}
-		composerTop := h - dpi(48)
-		if p.tab == "comments" && p.thread == 0 {
-			composerTop = h - dpi(76)
-		} else if p.tab == "activity" {
-			composerTop = h - dpi(36)
-		}
+		bs := computeBottomStack(w, h, p.tab, p.thread, p.replyTarget, p.activityLineText() != "", dpi)
 		listTop := dpi(134)
-		loc(listID, 0, listTop, w, max(dpi(40), composerTop-listTop-dpi(2)))
+		loc(listID, 0, listTop, w, max(dpi(40), bs.ListBottom-listTop-dpi(2)))
 		p.text(emptyID, map[string]string{"comments": "暂无评论", "chat": "暂无发言", "activity": "暂无动态"}[p.tab])
 		move(p.controls[emptyID], gap, listTop+dpi(20), full, dpi(24))
 		show(p.controls[emptyID], len(p.display) == 0)
+		// Status row, actionActive line, bound-reply chip and composer share bottomStackRects.
+		move(p.controls[statusID], bs.Status.L, bs.Status.T+1, max(dpi(20), bs.Status.R-bs.Status.L-dpi(124)), max(dpi(18), bs.Status.B-bs.Status.T-2))
+		show(p.controls[statusID], bs.Status.B > bs.Status.T && (p.waitText() != "" || p.spectator || p.tab == "comments" && p.thread == 0))
+		move(p.controls[markID], bs.Status.R-dpi(64), bs.Status.T+dpi(1), dpi(64), dpi(22))
+		move(p.controls[retryID], bs.Status.R-dpi(120), bs.Status.T+dpi(1), dpi(52), dpi(22))
 		if p.tab == "comments" && p.thread == 0 {
-			loc(statusID, gap, composerTop+dpi(8), full-dpi(76), dpi(20))
-			loc(markID, w-gap-dpi(64), composerTop+dpi(6), dpi(64), dpi(24))
-		} else if p.tab == "activity" {
-			loc(statusID, gap, composerTop+dpi(6), full-dpi(76), dpi(24))
-		} else {
-			loc(statusID, gap, composerTop-dpi(20), full-dpi(76), dpi(18))
-			show(p.controls[statusID], p.waitText() != "")
+			show(p.controls[markID], true)
 		}
-		move(p.controls[retryID], w-gap-dpi(56), composerTop+dpi(4), dpi(56), dpi(24))
-		show(p.controls[reactionID], p.tab != "activity")
+		show(p.controls[retryID], p.errors[p.key()] != "" || p.reactionFail != nil || p.status != "" && !p.closed)
+		hasActivityRow := bs.Activity.R > bs.Activity.L && !p.historyOpen
+		if bs.Activity.R > bs.Activity.L {
+			move(p.controls[typingID], bs.Activity.L, bs.Activity.T, bs.Activity.R-bs.Activity.L, bs.Activity.B-bs.Activity.T)
+			p.text(typingID, p.activityLineText())
+		}
+		show(p.controls[typingID], hasActivityRow)
+		if bs.ReplyStrip.R > bs.ReplyStrip.L {
+			move(p.controls[replyCancelID], bs.Cancel.L, bs.Cancel.T, bs.Cancel.R-bs.Cancel.L, bs.Cancel.B-bs.Cancel.T)
+			p.text(replyCancelID, "取消")
+		}
+		show(p.controls[replyCancelID], bs.ReplyStrip.R > bs.ReplyStrip.L && !p.historyOpen)
 		if p.tab != "activity" {
-			y := h - dpi(38)
-			button := dpi(52)
-			if p.tab == "chat" || p.thread > 0 || p.tab == "comments" {
-				extra := dpi(28)
-				loc(draftID, gap, y+dpi(3), full-button-extra-dpi(12), dpi(22))
-				loc(reactionID, w-gap-button-extra-dpi(6), y, extra, dpi(28))
-				loc(sendID, w-gap-button, y, button, dpi(28))
-			} else {
-				loc(draftID, gap, y+dpi(3), full-button-dpi(8), dpi(22))
-				loc(sendID, w-gap-button, y, button, dpi(28))
-			}
+			move(p.controls[reactionID], bs.Composer.Reaction.L, bs.Composer.Reaction.T, bs.Composer.Reaction.R-bs.Composer.Reaction.L, bs.Composer.Reaction.B-bs.Composer.Reaction.T)
+			show(p.controls[reactionID], true)
+			move(p.controls[draftID], bs.Composer.Edit.L, bs.Composer.Edit.T, max(dpi(8), bs.Composer.Edit.R-bs.Composer.Edit.L), max(dpi(16), bs.Composer.Edit.B-bs.Composer.Edit.T))
+			show(p.controls[draftID], true)
+			move(p.controls[sendID], bs.Composer.Send.L, bs.Composer.Send.T, bs.Composer.Send.R-bs.Composer.Send.L, bs.Composer.Send.B-bs.Composer.Send.T)
+			show(p.controls[sendID], true)
 		}
 		p.refreshList(force)
 	}
@@ -961,13 +1096,17 @@ func (p *panel) refreshList(force bool) {
 		src = p.feed
 	}
 	var key strings.Builder
-	fmt.Fprintf(&key, "%s/%d/", p.tab, p.thread)
+	fmt.Fprintf(&key, "%s/%d/r%d/", p.tab, p.thread, p.replyTarget)
 	for _, e := range src {
 		kind := str(e, "kind")
 		match := p.thread > 0 && (num(e, "id") == p.thread || kind == "reply" && num(e, "rootId") == p.thread) || p.thread == 0 && (p.tab == "activity" && kind == "event" || p.tab == "chat" && kind == "chat" || p.tab == "comments" && kind == "comment")
 		if match {
 			view = append(view, e)
-			fmt.Fprintf(&key, "%d:%s:%s\n", num(e, "id"), p.rowText(e), p.entrySummary(e))
+			mineSig := ""
+			for _, rr := range p.effectiveReactions(e) {
+				mineSig += fmt.Sprintf("%s:%d:%v;", str(rr, "emoji"), num(rr, "count"), yes(rr, "mine"))
+			}
+			fmt.Fprintf(&key, "%d:%s:%s|%s\n", num(e, "id"), p.rowText(e), p.entrySummary(e), mineSig)
 		}
 	}
 	if p.thread == 0 && p.tab == "comments" {
@@ -1097,10 +1236,10 @@ func (p *panel) drawItem(d *uiDraw) {
 		if id == membersID {
 			for index, person := range p.peers[:min(len(p.peers), 4)] {
 				x := dpi(21 * int32(index))
-				drawAvatar(dc, person, x+dpi(1), top+dpi(1), side-dpi(2), bg, dpi(2))
+				drawSoftAvatar(dc, person, x+dpi(2), top+dpi(4), side-dpi(8), dpi(1), false, bg)
 			}
 		} else {
-			drawCircle(dc, dpi(1), top+dpi(1), side-dpi(2), fieldBg, bg, dpi(2))
+			drawCircle(dc, dpi(1), top+dpi(1), side-dpi(2), fieldBg, cHairline, dpi(2))
 			disc := uiRect{dpi(1), top + dpi(1), side - dpi(1), top + side - dpi(1)}
 			symbol := getText(d.Window)
 			color := ink
@@ -1122,7 +1261,7 @@ func (p *panel) drawItem(d *uiDraw) {
 		_, aligned := p.cvs.status()
 		fg := accent
 		if isIssue {
-			fg = rgb(230, 155, 76)
+			fg = cCoralInk
 		} else if aligned || p.leaving {
 			fg = muted
 		}
@@ -1148,10 +1287,12 @@ func (p *panel) drawItem(d *uiDraw) {
 		return
 	}
 	if id == reactionID {
+		// Left-bottom coralSoft square key + coralInk smile icon (ref-2 / contract).
 		fill(dc, r, bg)
-		fg := muted
-		if p.reactionFail != nil {
-			fg = rgb(230, 155, 76)
+		roundedBorder(dc, r, cCoralSoft, cCoralSoft, dpi(11), dpi(1))
+		fg := cCoralInk
+		if d.State&4 != 0 {
+			fg = cSecondary
 		}
 		drawSmileIcon(dc, (r.L+r.R)/2, (r.T+r.B)/2, fg)
 		return
@@ -1175,27 +1316,34 @@ func (p *panel) drawItem(d *uiDraw) {
 	active := id == submitID || id == sendID
 	sel := id == joinID && p.joining || id == createID && !p.joining || p.thread == 0 && (id == chatID && p.tab == "chat" || id == commentsID && p.tab == "comments" || id == activityID && p.tab == "activity")
 	isTab := id == joinID || id == createID || id == commentsID || id == chatID || id == activityID
-	clr, fg := bg, muted
+	clr, fg := bg, cSecondary
 	if active {
-		clr = accent
-		fg = bg
+		clr = cAccentFill
+		fg = cInk
 		if d.State&4 != 0 && !p.busy {
-			clr = fieldBg
-			fg = muted
+			clr = cRaised
+			fg = cSecondary
 		}
 	} else if id == retryID || (!isTab && d.State&1 != 0) {
-		clr = fieldBg
-		fg = ink
+		clr = cRaised
+		fg = cInk
+	} else if isTab && d.State&1 != 0 {
+		clr = cTint
 	}
 	if sel {
-		fg = ink
+		clr = cAccentFill
+		fg = cInk
 	}
-	if active || id == retryID {
-		radius := dpi(8)
-		if active {
+	if active || sel || id == retryID || clr != bg {
+		radius := dpi(11)
+		if sel {
 			radius = (r.B - r.T) / 2
 		}
-		rounded(dc, r, clr, radius)
+		if clr == cRaised {
+			roundedBorder(dc, r, clr, cHairline, radius, dpi(1))
+		} else {
+			rounded(dc, r, clr, radius)
+		}
 	}
 	rr := r
 	value := getText(d.Window)
@@ -1229,10 +1377,6 @@ func (p *panel) drawItem(d *uiDraw) {
 			angle += float64(time.Now().UnixMilli()%900) * (2 * math.Pi / 900)
 		}
 		drawWaitArc(dc, r.R-dpi(16), (r.T+r.B)/2, angle, fg)
-	}
-	if sel {
-		tw := captionWidthWithFont(dc, value, panelBoldFont)
-		fill(dc, uiRect{r.L, r.B - dpi(2), min(r.R, r.L+tw), r.B}, ink)
 	}
 }
 func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
@@ -1273,7 +1417,7 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			}
 			return 0
 		}
-		if code == 0 && id >= titleID && id <= infoCloseID {
+		if code == 0 && id >= titleID && id <= replyCancelID {
 			ui.action(id)
 			return 0
 		}
@@ -1324,7 +1468,6 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 				bw := dpi(1)
 				if focus == ctrl {
 					border = accent
-					bw = dpi(2)
 				}
 				roundedBorder(dc, box, inputBg, border, dpi(8), bw)
 			}
@@ -1337,13 +1480,26 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			fill(dc, uiRect{0, dpi(94), c.R, dpi(95)}, dividerBg)
 			// Divider below tabs/detail bar
 			fill(dc, uiRect{0, dpi(132), c.R, dpi(133)}, dividerBg)
-			// Divider above composer
+			// Bottom stack: divider at list bottom, capsule input, bound-reply chip.
+			bs := computeBottomStack(c.R, c.B, ui.tab, ui.thread, ui.replyTarget, ui.activityLineText() != "", dpi)
+			fill(dc, uiRect{0, bs.ListBottom, c.R, bs.ListBottom + dpi(1)}, dividerBg)
 			if ui.tab != "activity" {
-				composerTop := c.B - dpi(48)
-				if ui.tab == "comments" && ui.thread == 0 {
-					composerTop = c.B - dpi(76)
+				cb := bs.Composer.Capsule
+				capsule := uiRect{cb.L, cb.T, cb.R, cb.B}
+				focus, _, _ := ui32.NewProc("GetFocus").Call()
+				edge, bw := cardBorder, dpi(1)
+				if focus == ui.controls[draftID] {
+					edge = accent
 				}
-				fill(dc, uiRect{0, composerTop, c.R, composerTop + dpi(1)}, dividerBg)
+				radius := (capsule.B - capsule.T) / 2
+				roundedBorder(dc, capsule, inputBg, edge, radius, bw)
+				if bs.ReplyStrip.R > bs.ReplyStrip.L {
+					rs := bs.ReplyStrip
+					strip := uiRect{rs.L, rs.T, rs.R, rs.B}
+					roundedBorder(dc, strip, chipMineBg, accent, (rs.B-rs.T)/2, dpi(1))
+					tr := uiRect{bs.ReplyText.L, bs.ReplyText.T, bs.ReplyText.R, bs.ReplyText.B}
+					label(dc, replyBoundChipText(ui.replyTarget, ui.replyAuthorName()), &tr, smallFont, accent, 0x24)
+				}
 			}
 		}
 		ui32.NewProc("EndPaint").Call(h, addr(&ps))
@@ -1358,56 +1514,38 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			return 1
 		}
 		if item.ID == listID {
-			item.Height = uint32(dpi(64))
-			if int(item.Item) < len(ui.display) {
-				e := ui.display[item.Item]
-				lh := ui.controls[listID]
-				dc, _, _ := ui32.NewProc("GetDC").Call(lh)
-				_, bh := ui.rowSize(dc, client(lh).R, e)
-				ui32.NewProc("ReleaseDC").Call(lh, dc)
-				if ui.tab == "comments" && ui.thread == 0 {
-					h := bh + dpi(62)
-					if ui.entrySummary(e) != "" {
-						h += dpi(20)
-					}
-					item.Height = uint32(h)
-				} else if ui.tab == "comments" && ui.thread > 0 {
-					h := bh + dpi(44)
-					if len(objs(e["reactions"])) > 0 {
-						h += dpi(28)
-					}
-					item.Height = uint32(h)
-				} else if ui.tab == "activity" {
-					item.Height = uint32(bh + dpi(36))
-				} else {
-					h := bh + dpi(38)
-					if ui.thread > 0 && len(objs(e["reactions"])) > 0 {
-						h += dpi(28)
-					} else if ui.entrySummary(e) != "" {
-						h += dpi(22)
-					}
-					item.Height = uint32(h)
-				}
-			}
+			lh := ui.controls[listID]
+			w := max(dpi(200), client(lh).R)
+			dc, _, _ := ui32.NewProc("GetDC").Call(lh)
+			h := ui.measureListItemHeight(dc, w, int(item.Item))
+			ui32.NewProc("ReleaseDC").Call(lh, dc)
+			item.Height = uint32(max(dpi(24), h))
 			return 1
 		}
 	case 0x138, 0x133, 0x134:
 		color := bg
-		if l == ui.controls[historySurfaceID] || l == ui.controls[historyTitleID] || l == ui.controls[infoSurfaceID] || l == ui.controls[infoTextID] {
+		if l == ui.controls[historySurfaceID] || l == ui.controls[historyTitleID] || l == ui.controls[infoSurfaceID] || l == ui.controls[infoTextID] || l == ui.controls[historyListID] {
 			color = fieldBg
 		}
 		if msg == 0x133 {
-			if l == ui.controls[draftID] {
-				color = bg
-			} else {
-				color = inputBg
+			color = inputBg
+		}
+		if l == ui.controls[listID] || l == ui.controls[historyListID] {
+			if msg == 0x134 {
+				gdi.NewProc("SetBkColor").Call(w, uintptr(color))
+				gdi.NewProc("SetTextColor").Call(w, uintptr(ink))
+				return brush(color)
 			}
 		}
 		gdi.NewProc("SetBkColor").Call(w, uintptr(color))
 		textColor := ink
 		if l == ui.controls[statusID] && (ui.issue != "" || ui.errors[ui.key()] != "") {
-			textColor = rgb(230, 155, 76)
-		} else if l == ui.controls[lobbyHelpID] || l == ui.controls[emptyID] || l == ui.controls[onlineCountID] {
+			textColor = cCoralInk
+		} else if l == ui.controls[statusID] && ui.spectator {
+			textColor = cAccentText
+		} else if l == ui.controls[onlineCountID] || l == ui.controls[typingID] {
+			textColor = cSecondary
+		} else if l == ui.controls[lobbyHelpID] || l == ui.controls[emptyID] {
 			textColor = muted
 		}
 		gdi.NewProc("SetTextColor").Call(w, uintptr(textColor))
@@ -1458,7 +1596,7 @@ func main() {
 	if ui.h == 0 {
 		return
 	}
-	dark := int32(1)
+	dark := int32(0)
 	dwm := syscall.NewLazyDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
 	if dwm.Find() == nil {
 		dwm.Call(ui.h, 20, addr(&dark), 4)
@@ -1472,6 +1610,14 @@ func main() {
 		if int32(v) <= 0 {
 			break
 		}
+		// P1-6: messages belonging to the emoji picker (its popup or search EDIT) go
+		// straight to Translate/Dispatch so the picker's own handleKey (with IME guard)
+		// handles Esc — never let main panel Esc/IsDialogMessageW swallow them.
+		if isEmojiPickerWindow(m.Wnd) {
+			ui32.NewProc("TranslateMessage").Call(addr(&m))
+			ui32.NewProc("DispatchMessageW").Call(addr(&m))
+			continue
+		}
 		if m.ID == 0x100 && m.W == 27 {
 			if ui.infoOpen {
 				ui.infoOpen = false
@@ -1481,6 +1627,10 @@ func main() {
 			if ui.historyOpen {
 				ui.historyOpen = false
 				ui.layoutFeedback()
+				continue
+			}
+			if ui.replyTarget > 0 {
+				ui.clearInlineReply()
 				continue
 			}
 			if ui.thread > 0 {
@@ -1507,11 +1657,32 @@ func main() {
 				continue
 			}
 		}
-		is, _, _ := ui32.NewProc("IsDialogMessageW").Call(ui.h, addr(&m))
-		if is == 0 {
-			ui32.NewProc("TranslateMessage").Call(addr(&m))
-			ui32.NewProc("DispatchMessageW").Call(addr(&m))
+		msgRoot, _, _ := ui32.NewProc("GetAncestor").Call(m.Wnd, 2) // GA_ROOT = 2
+		if shouldDialogFilterMessage(uintptr(msgRoot), ui.h) {
+			is, _, _ := ui32.NewProc("IsDialogMessageW").Call(ui.h, addr(&m))
+			if is != 0 {
+				continue
+			}
 		}
+		ui32.NewProc("TranslateMessage").Call(addr(&m))
+		ui32.NewProc("DispatchMessageW").Call(addr(&m))
 	}
 	ui.bridge.stop()
+}
+
+// applyHotboxIsolation sets TOGETHER_COPY_FOLDER only when Together.exe sits next to
+// resources/hotbox-v6. Returns true when hotbox isolation is active for this process.
+func applyHotboxIsolation() bool {
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	if detectHotboxCopyFolder(exe, os.Stat) == "" {
+		return false
+	}
+	return os.Setenv("TOGETHER_COPY_FOLDER", hotboxCopyFolder) == nil
+}
+
+func (p *panel) localAffinityVersion() string {
+	return localVersionFromPeers(p.peers, p.me)
 }

@@ -66,7 +66,7 @@ export async function serve(board, { address, port = 0, bind = "0.0.0.0", allowA
       res.end(JSON.stringify(result));
     } catch (e) {
       res.writeHead(400);
-      res.end(JSON.stringify({ error: e.message, field: e.field }));
+      res.end(JSON.stringify({ error: e.message, ...(e.field !== undefined ? { field: e.field } : {}), ...(e.code !== undefined ? { code: e.code } : {}) }));
     }
   });
   server.requestTimeout = 8000;

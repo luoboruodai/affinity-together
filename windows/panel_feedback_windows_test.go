@@ -42,8 +42,13 @@ func TestRepliesMatchSnapshotReadDismissAndOwnRootRules(t *testing.T) {
 	}
 }
 func TestChatColorsUseMacGradientStops(t *testing.T) {
-	if chatColor(0) != rgb(11, 127, 134) || chatColor(.28) != rgb(13, 148, 136) || chatColor(.6) != rgb(16, 163, 127) || chatColor(1) != rgb(31, 191, 143) {
-		t.Fatal("palette diverges from Mac gradient")
+	if chatColor(0) != colorFromSRGB(0xDCEAB8) || chatColor(.28) != colorFromSRGB(0xD4E4A6) || chatColor(.6) != cAccentFill || chatColor(1) != colorFromSRGB(0xC7DC8F) {
+		t.Fatal("chat palette diverges from warm sage tokens")
+	}
+	for _, x := range []float64{0, .28, .6, 1} {
+		if contrastRatio(chatColor(x), cInk) < 4.5 {
+			t.Fatal("sage chat color fails 4.5:1 contrast with ink")
+		}
 	}
 	if blend(bg, ink, 0) != bg || blend(bg, ink, 1) != ink {
 		t.Fatal("arrival fading changes final colors")
@@ -179,9 +184,12 @@ func TestMessageBylineKeepsAvatarNameAndClockIndependent(t *testing.T) {
 	}
 }
 
-func TestWindowsPaletteAndAvatarsMatchMacDarkSpec(t *testing.T) {
-	if bg != rgb(29, 31, 33) || fieldBg != rgb(44, 47, 49) || inputBg != rgb(36, 41, 43) || accent != rgb(133, 212, 186) {
-		t.Fatal("panel palette diverges from Mac PanelPalette")
+func TestWindowsPaletteAndAvatarsMatchCreamSpec(t *testing.T) {
+	if bg != colorFromSRGB(0xF5F2E9) || fieldBg != colorFromSRGB(0xFCFBF7) || inputBg != colorFromSRGB(0xFCFBF7) || accent != colorFromSRGB(0x3B5A24) || ink != colorFromSRGB(0x1D332A) {
+		t.Fatal("panel palette diverges from warm-cream CONTRACT tokens")
+	}
+	if contrastRatio(ink, bg) < 4.5 || contrastRatio(ink, fieldBg) < 4.5 || contrastRatio(accent, bg) < 4.5 {
+		t.Fatal("rebound palette text contrast below 4.5:1")
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()

@@ -94,13 +94,12 @@ struct PopoverEntrance: ViewModifier {
     let squashY = reduced ? 1 : motion.squash(.popover)
     let squashX = reduced ? 1 : 0.96
     let shift = reduced ? 0 : -motion.offset(.popover)
-    content
-      .opacity(contentVisible ? 1 : 0.72)
-      .offset(y: contentVisible || reduced ? 0 : -4)
-      .scaleEffect(x: open ? 1 : squashX, y: open ? 1 : squashY, anchor: anchor)
+      content
+      .opacity(open ? (contentVisible ? 1 : 0.72) : 0)
       .offset(y: open ? 0 : shift)
-      .opacity(open ? 1 : 0)
+      .scaleEffect(x: open ? 1 : squashX, y: open ? 1 : squashY, anchor: anchor)
       .onAppear { play() }
+      // Container leads; inner content follows by one stagger tick (kubai 027e).
       .onReceive(motion.$replay.dropFirst()) { if $0 == .popover { play() } }
   }
   private func play() {
@@ -113,6 +112,18 @@ struct PopoverEntrance: ViewModifier {
         withAnimation(.easeOut(duration: motion.opacityDuration(.popover, reduced: reduced))) { contentVisible = true }
       }
     }
+  }
+}
+
+/// Instant pointer-down response (Apple Design §1, Emil press 0.97 / 120ms); reduced motion drops scale.
+struct QuietPressStyle: ButtonStyle {
+  var scale: CGFloat = 0.97
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
+      .opacity(configuration.isPressed ? 0.86 : 1)
+      .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
   }
 }
 
@@ -147,7 +158,7 @@ struct LateStatus: View {
   var delay = 1.0
   @State private var show = false
   var body: some View {
-    Text(text).font(.caption).foregroundStyle(.secondary).opacity(show ? 1 : 0)
+    Text(text).font(.caption).foregroundStyle(Color(nsColor: PanelPalette.secondary)).opacity(show ? 1 : 0)
       .task { try? await Task.sleep(for: .seconds(delay)); if !Task.isCancelled { show = true } }
   }
 }
@@ -156,7 +167,7 @@ struct DiscussionSkeleton: View {
   @Environment(\.accessibilityReduceMotion) private var reduced
   @State private var phase: CGFloat = -1
   var body: some View {
-    let base = Color.white.opacity(0.08)
+    let base = Color(nsColor: PanelPalette.raised)
     VStack(alignment: .leading, spacing: 0) {
       ForEach(0..<3, id: \.self) { idx in
         HStack(alignment: .top, spacing: 12) {
@@ -175,7 +186,7 @@ struct DiscussionSkeleton: View {
     .overlay {
       if !reduced {
         GeometryReader { geo in
-          LinearGradient(colors: [.clear, Color.white.opacity(0.14), .clear], startPoint: .leading, endPoint: .trailing)
+          LinearGradient(colors: [.clear, Color(nsColor: PanelPalette.surface).opacity(0.85), .clear], startPoint: .leading, endPoint: .trailing)
             .frame(width: 180)
             .offset(x: phase * (geo.size.width + 180))
         }.allowsHitTesting(false).clipped()
@@ -256,18 +267,18 @@ struct MotionEditor: View {
         path.addCurve(to: .init(x: size.width, y: baseline),
                       control1: .init(x: size.width * 0.2, y: c1y),
                       control2: .init(x: size.width * 0.35, y: baseline))
-        ctx.stroke(path, with: .color(.mint), lineWidth: 2)
+        ctx.stroke(path, with: .color(Color(nsColor: PanelPalette.accentText)), lineWidth: 2)
         if peak.percent > 0.2 {
           let px = size.width * peak.atFraction
           let py = baseline - span * (peak.percent / 100.0)
-          ctx.fill(Path(ellipseIn: CGRect(x: px - 3, y: py - 3, width: 6, height: 6)), with: .color(.orange))
+          ctx.fill(Path(ellipseIn: CGRect(x: px - 3, y: py - 3, width: 6, height: 6)), with: .color(Color(nsColor: PanelPalette.coralInk)))
         }
       }.frame(height: 52)
       HStack {
         Text("到达终点  \(Int(motion.duration(kind) * 1000)) ms").font(.caption).monospacedDigit()
         if peak.percent > 0.2 {
           Text(String(format: "峰值 +%.1f%% @ %d ms", peak.percent, Int(motion.duration(kind) * peak.atFraction * 1000)))
-            .font(.caption).foregroundStyle(.orange).monospacedDigit()
+            .font(.caption).foregroundStyle(Color(nsColor: PanelPalette.coralInk)).monospacedDigit()
         }
       }
       HStack {
@@ -283,7 +294,7 @@ struct MotionEditor: View {
           }
         }
       }
-    }.padding(16).frame(width: 400).preferredColorScheme(.dark)
+    }.padding(16).frame(width: 400).preferredColorScheme(.light)
   }
   private func slider(_ name: String, _ key: WritableKeyPath<MotionValues, Double>, _ range: ClosedRange<Double>, _ unit: String, factor: Double = 1) -> some View {
     let value = Binding(get: { motion.values(kind)[keyPath: key] }, set: { var v = motion.values(kind); v[keyPath: key] = $0; motion.tokens[kind] = v })
@@ -291,7 +302,7 @@ struct MotionEditor: View {
       Text(name).frame(width: 44, alignment: .leading)
       Slider(value: value, in: range, onEditingChanged: { if !$0 { motion.replay = kind } })
         .background(GeometryReader { geo in
-          Rectangle().fill(.secondary).frame(width: 1, height: 5)
+          Rectangle().fill(Color(nsColor: PanelPalette.muted)).frame(width: 1, height: 5)
             .offset(x: 8 + (geo.size.width - 16) * (kind.defaults[keyPath: key] - range.lowerBound) / (range.upperBound - range.lowerBound), y: geo.size.height - 3)
         })
       let fmt = (unit == "×" || unit.isEmpty) ? "%.2f %@" : "%.0f %@"
@@ -327,17 +338,21 @@ struct RoomEntryAction: View {
   var body: some View {
     let hasProgress = model.busy && phase >= 1 && transferFraction != nil
     VStack(spacing: 8) {
+      let entryEnabled = allowed && model.ready && !model.busy
       Button(action: start) {
-        Text(joining ? "加入房间" : "创建房间").lineLimit(1)
-          .frame(maxWidth: .infinity)
+        Text(joining ? "加入房间" : "创建房间").font(.system(size: 13, weight: .semibold)).lineLimit(1)
+          .foregroundStyle(entryEnabled ? Color(nsColor: PanelPalette.ink) : Color(nsColor: PanelPalette.secondary))
+          .frame(maxWidth: .infinity).frame(height: 38)
+          .background(Capsule().fill(entryEnabled ? Color(nsColor: PanelPalette.accentFill) : Color(nsColor: PanelPalette.raised)))
+          .overlay(Capsule().strokeBorder(entryEnabled ? Color.clear : Color(nsColor: PanelPalette.hairline)))
           .overlay(alignment: .trailing) {
             if model.busy && phase == 1 && !hasProgress {
               if reduced { Image(systemName: "hourglass").padding(.trailing, 12) }
-              else { ProgressView().controlSize(.small).padding(.trailing, 12) }
+              else { ProgressView().controlSize(.small).tint(Color(nsColor: PanelPalette.ink)).padding(.trailing, 12) }
             }
           }
-      }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
-        .disabled(!allowed || !model.ready || model.busy)
+      }.buttonStyle(QuietPressStyle(scale: 0.98))
+        .disabled(!entryEnabled)
         .accessibilityValue(model.busy ? "正在处理" : "")
       VStack(alignment: .leading, spacing: 4) {
         HStack(spacing: 8) {
@@ -346,22 +361,23 @@ struct RoomEntryAction: View {
               let pct = Int((frac * 100).rounded())
               let etaText = model.transferETA.map { "约 \($0) 秒" } ?? "正在估算…"
               Text("\(model.stage) \(pct)%  (\(byteLabel(model.transferLoaded))/\(byteLabel(model.transferTotal)) · \(etaText))")
-                .font(.caption).monospacedDigit().lineLimit(2).foregroundStyle(.secondary)
+                .font(.caption).monospacedDigit().lineLimit(2).foregroundStyle(Color(nsColor: PanelPalette.secondary))
             } else if phase >= 2 {
               Text(model.stage + (phase == 3 ? "，耗时较长，仍可取消" : "")).font(.caption).lineLimit(2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color(nsColor: PanelPalette.secondary))
             }
             Spacer(minLength: 0)
             Button("取消") { model.cancelStart() }.buttonStyle(.plain)
           } else if showStartup && !model.ready && model.error.isEmpty {
-            Text("正在启动本地协作服务").font(.caption).foregroundStyle(.secondary)
+            Text("正在启动本地协作服务").font(.caption).foregroundStyle(Color(nsColor: PanelPalette.secondary))
           }
         }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
         if let frac = transferFraction, hasProgress {
           GeometryReader { geo in
             ZStack(alignment: .leading) {
-              Capsule().fill(Color(nsColor: PanelPalette.accent).opacity(0.16))
-              Capsule().fill(Color(nsColor: PanelPalette.accent)).frame(width: max(4, geo.size.width * frac))
+              Capsule().fill(Color(nsColor: PanelPalette.raised))
+              Capsule().fill(Color(nsColor: PanelPalette.accentFill)).frame(width: max(4, geo.size.width * frac))
+                .overlay(Capsule().strokeBorder(Color(nsColor: PanelPalette.hairline)))
             }
           }.frame(height: 4).animation(reduced ? nil : .easeOut(duration: 0.16), value: frac)
         }

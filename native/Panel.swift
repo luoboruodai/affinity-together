@@ -1,18 +1,34 @@
 import AppKit
 import SwiftUI
 
-private let ink = Color(nsColor: PanelPalette.primary)
+private let ink = Color(nsColor: PanelPalette.ink)
 private let quiet = Color(nsColor: PanelPalette.secondary)
-private let accent = Color(nsColor: PanelPalette.accent)
+private let accent = Color(nsColor: PanelPalette.accentText)
 private let symbols = ["👍", "❤️", "🎉", "👀", "✅"]
 
 struct Avatar: View {
   let name: String, color: String
   var size: CGFloat = 26
+  var halo: Bool = false
+  var online: Bool = false
+  var textColor: Color? = nil
+  private var pastelRing: Color {
+    let index = name.unicodeScalars.reduce(0) { $0 &+ Int($1.value) } % PanelPalette.pastelHalos.count
+    return Color(nsColor: PanelPalette.pastelHalos[index])
+  }
   var body: some View {
     Text(String(name.prefix(1)).uppercased()).font(.system(size: size * 0.45, weight: .semibold))
-      .foregroundStyle(.white).frame(width: size, height: size)
-      .background(Circle().fill(Color(nsColor: memberColor(color)))).accessibilityHidden(true)
+      .foregroundStyle(textColor ?? .white).frame(width: size, height: size)
+      .background(Circle().fill(Color(nsColor: memberColor(color))))
+      .background { if halo { Circle().fill(pastelRing).frame(width: size + 8, height: size + 8) } }
+      .overlay(alignment: .bottomTrailing) {
+        if online {
+          Circle().fill(Color(nsColor: PanelPalette.online)).frame(width: 8, height: 8)
+            .overlay(Circle().strokeBorder(Color(nsColor: PanelPalette.surface), lineWidth: 1.5))
+            .offset(x: 3, y: 3)
+        }
+      }
+      .accessibilityHidden(true)
   }
 }
 struct RoomPresence: View {
@@ -48,7 +64,7 @@ struct RoomPresence: View {
               VStack(alignment: .leading, spacing: 12) {
               ForEach(people) { person in
                 HStack(spacing: 8) {
-                  Avatar(name: person.name, color: person.color, size: 23)
+                  Avatar(name: person.name, color: person.color, size: 23, halo: true, online: true)
                   VStack(alignment: .leading, spacing: 4) {
                     FitLabel(person.name, font: .systemFont(ofSize: 13, weight: .medium), color: PanelPalette.primary)
                     SharedBody(person.action, font: .systemFont(ofSize: 10), color: PanelPalette.secondary)
@@ -60,7 +76,7 @@ struct RoomPresence: View {
                 .accessibilityValue(person.action)
               }
             }.padding(16)
-            }.modifier(PopoverEntrance(anchor: .topLeading)).preferredColorScheme(.dark)
+            }.modifier(PopoverEntrance(anchor: .topLeading)).preferredColorScheme(.light)
           }
       }
       Button(action: invite) {
@@ -87,7 +103,7 @@ private struct IconButton: View {
       Image(systemName: symbol).font(.system(size: 14, weight: .medium)).frame(
         width: 28, height: 28
       ).contentShape(Rectangle())
-    }.buttonStyle(.plain).foregroundStyle(quiet).accessibilityLabel(label).help(label)
+    }.buttonStyle(QuietPressStyle()).foregroundStyle(quiet).accessibilityLabel(label).help(label)
   }
 }
 private struct TabBounds: PreferenceKey {
@@ -152,7 +168,8 @@ struct PanelView: View {
     )
     .environment(\.panelSize, panel.size)
     }
-    .background(Color(nsColor: PanelPalette.background)).foregroundStyle(ink).preferredColorScheme(.dark).tint(accent)
+    .background(Color(nsColor: PanelPalette.background)).foregroundStyle(ink)
+    .preferredColorScheme(.light).environment(\.colorScheme, .light).tint(accent)
     .animation(motion.animation(.navigation, reduced: reduceMotion), value: model.connected)
     .onReceive(motion.$replay.dropFirst()) { preset in
       if preset == .toast && model.connected {
@@ -169,6 +186,7 @@ struct PanelView: View {
       }
     }
     .onChange(of: model.point) { _, value in if value != nil { composing = true } }
+    .onChange(of: model.inlineReplyID) { _, newValue in if newValue != nil { composing = true } }
     .onChange(of: model.connected) { _, active in
       if !active {
         joining = true
@@ -194,7 +212,8 @@ struct PanelView: View {
   private func tabButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View
   {
     Button(action: action) {
-      Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1).fixedSize()
+      // Constant weight avoids horizontal tab shift on selection (kubai 028e); underline + ink carry state.
+      Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1).fixedSize()
         .foregroundStyle(selected ? ink : quiet)
         .padding(.vertical, 8)
     }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
@@ -261,7 +280,7 @@ struct PanelView: View {
             }
             Divider()
           }
-          Button("重新对齐画布") { model.overlay.calibrate() }.disabled(!model.overlay.available)
+          Button("两点框选对齐画布…") { model.manualCalibrateCanvas() }.disabled(!model.overlay.available)
           Button(model.leaving ? "正在离开房间" : "离开房间") { model.leaveRoom() }.disabled(model.leaving)
           Divider()
           Button("退出 Together") { NSApp.terminate(nil) }
@@ -282,6 +301,7 @@ struct PanelView: View {
         Spacer(minLength: 0)
         RoomStatusButton(model: model)
       }
+      FollowStatusLine(model: model)
     }.padding(.horizontal, 16).padding(.vertical, 12)
 
     Divider()
@@ -380,6 +400,12 @@ struct PanelView: View {
     return DiscussionList(entries: rows, row: { e in
       VStack(spacing: 0) {
         rootRow(e)
+        HStack(spacing: 14) {
+          inlineReplyButton(e)
+          viewRepliesButton(e)
+          Spacer(minLength: 0)
+        }
+        .padding(.leading, 55).padding(.trailing, 16).frame(height: 28)
         Divider().padding(.leading, 52)
       }
     }, empty: {
@@ -387,34 +413,88 @@ struct PanelView: View {
     }, tail: { EmptyView() },
        viewportStore: discussionViewports.store(for: "comments"))
   }
+  private var myDisplayName: String {
+    model.entries.first(where: { $0.authorID == model.me })?.name ?? "我"
+  }
+  private func inlineReplyButton(_ e: Entry) -> some View {
+    Button {
+      model.beginInlineReply(to: e)
+      composing = true
+    } label: {
+      HStack(spacing: 6) {
+        Avatar(name: myDisplayName, color: "#CDE098", size: 16, textColor: ink)
+        Text("回复…").font(.caption).lineLimit(1).fixedSize()
+          .foregroundStyle(Color(nsColor: PanelPalette.secondary))
+      }.padding(.vertical, 3).contentShape(Rectangle())
+    }
+    .buttonStyle(QuietPressStyle(scale: 0.97))
+    .accessibilityLabel("内联回复 \(e.name)：\(String(e.body.prefix(24)))")
+    .accessibilityHint("只聚焦底部输入框并设为回复目标，不跳转页面")
+  }
+  @ViewBuilder private func viewRepliesButton(_ e: Entry) -> some View {
+    let count = relatives(e).count
+    if count > 0 {
+      Button { openDiscussion(e.id) } label: {
+        Text("查看 \(count) 条回复").font(.caption).monospacedDigit().lineLimit(1).fixedSize()
+          .foregroundStyle(accent)
+          .padding(.vertical, 3).contentShape(Rectangle())
+      }
+      .buttonStyle(QuietPressStyle(scale: 0.97))
+      .accessibilityLabel("查看 \(count) 条既有回复")
+      .accessibilityHint("打开回复详情页")
+    }
+  }
   private func chat(_ root: Entry?) -> some View {
     let entries = root.map { [$0] + relatives($0) } ?? model.entries.filter {
       $0.kind == "chat" || ($0.kind == "reaction" && $0.target == nil)
     }
     let identity = model.me + (root.map { "-thread-" + String($0.id) } ?? "-room")
-    return GradientChatThread(entries: entries, me: model.me, identity: identity,
+    return VStack(spacing: 0) {
+    GradientChatThread(entries: entries, me: model.me, identity: identity,
       unread: { root == nil && $0.kind == "chat" && model.unread($0) },
       metadata: { e in
-        HStack(spacing: 4) {
-          Avatar(name: e.name, color: e.color, size: 20)
+        HStack(spacing: 6) {
+          Avatar(name: e.name, color: e.color, size: 20, halo: true)
           byline(e)
         }
       },
       actions: { e in
         reactionMenu(e.id)
       }, footer: { e in
-        let reactions = model.effectiveReactions(for: e)
-        if root != nil && !reactions.isEmpty {
-          reactionChips(e)
-        } else if root == nil && e.kind == "chat" && (!relatives(e).isEmpty || !reactions.isEmpty) {
-          Button { openDiscussion(e.id) } label: { summary(e) }
-            .buttonStyle(.plain).accessibilityLabel("查看发言回复与回应")
-        }
+        // Footer carries reaction chips ONLY. Zero-reaction bubbles have no footer slot at all,
+        // so same-author continuation bubbles are truly 4pt apart.
+        reactionChips(e)
       }, open: root == nil ? { model.markThreadRead($0.id) } : nil,
       sharedNamespace: reduceNavigationMotion ? nil : discussionNamespace,
       sharedRootID: reduceNavigationMotion ? nil : discussionSourceID,
       focusReturnID: root == nil ? chatReturnFocusID : nil,
-      viewportStore: root == nil ? roomChatViewport : nil)
+      viewportStore: root == nil ? roomChatViewport : nil,
+      hasFooter: { e in
+        GradientChatStyle.chatFooterVisible(reactionCount: model.effectiveReactions(for: e).count)
+      },
+      menuItems: { e in
+        // Every bubble gets the 5 whitelisted reactions via context menu (unique IDs, never jumps).
+        var items = symbols.enumerated().map { index, symbol in
+          ChatBubbleMenuItem(id: "react-\(e.id)-\(index)", title: "回应 \(symbol)") {
+            model.react(symbol, to: e.id)
+          }
+        }
+        if root == nil && e.kind == "chat" {
+          items.append(ChatBubbleMenuItem(id: "reply-\(e.id)", title: "回复 \(e.name)") {
+            model.beginInlineReply(to: e) // root onChange(inlineReplyID) focuses composer; never jumps
+          })
+          let count = relatives(e).count
+          if count > 0 {
+            items.append(ChatBubbleMenuItem(id: "view-\(e.id)", title: "查看 \(count) 条回复") {
+              self.openDiscussion(e.id) // explicit menu action only, never on bubble click
+            })
+          }
+          items.append(ChatBubbleMenuItem(id: "read-\(e.id)", title: "标记已读") {
+            model.markThreadRead(e.id)
+          })
+        }
+        return items
+      })
       .id(identity)
       .overlay(alignment: .topLeading) {
         if entries.isEmpty {
@@ -422,6 +502,8 @@ struct PanelView: View {
           else { empty("暂无发言").allowsHitTesting(false) }
         }
       }
+    ActivityPromptLine(prompt: model.activityPrompt)
+    }
   }
   @ViewBuilder private func summary(_ entry: Entry) -> some View {
     let count = relatives(entry).count
@@ -442,17 +524,19 @@ struct PanelView: View {
       openDiscussion(e.id)
     } label: {
       HStack(alignment: .top, spacing: 12) {
-        Avatar(name: e.name, color: e.color, size: 27)
+        Avatar(name: e.name, color: e.color, size: 27, halo: true)
         VStack(alignment: .leading, spacing: 4) {
           if e.kind == "comment" {
             FitLabel("#\(e.id)  " + (e.layer ?? "画布"),
                      font: .monospacedDigitSystemFont(ofSize: 10, weight: .regular), color: PanelPalette.secondary)
           }
           byline(e)
-          SharedBody(e.body, font: .systemFont(ofSize: 13), color: PanelPalette.primary, lines: 3)
+          SharedBody(e.body, font: .systemFont(ofSize: 13), color: PanelPalette.primary, lines: 3,
+                     highlightMentions: true)
           summary(e)
         }
         Spacer(minLength: 4)
+        reactionMenu(e.id)
         if model.unread(e) {
           Circle().fill(accent).frame(width: 6, height: 6).padding(.top, 4).accessibilityLabel("未读")
         }
@@ -492,14 +576,15 @@ struct PanelView: View {
   }
   private func message(_ e: Entry, interactions: Bool) -> some View {
     HStack(alignment: .top, spacing: 8) {
-      Avatar(name: e.name, color: e.color, size: 24)
+      Avatar(name: e.name, color: e.color, size: 24, halo: true)
       VStack(alignment: .leading, spacing: 4) {
         HStack(spacing: 8) {
           byline(e)
           Spacer()
           if interactions { reactionMenu(e.id) }
         }
-        SharedBody(e.body, font: .systemFont(ofSize: 13), color: PanelPalette.primary, selectable: true)
+        SharedBody(e.body, font: .systemFont(ofSize: 13), color: PanelPalette.primary, selectable: true,
+                   highlightMentions: true)
         if interactions && !model.effectiveReactions(for: e).isEmpty {
           reactionChips(e)
         }
@@ -510,23 +595,34 @@ struct PanelView: View {
         namespace: discussionNamespace, source: false))
   }
   private func reactionChips(_ entry: Entry) -> some View {
-    ViewThatFits(in: .horizontal) {
-      HStack(spacing: 4) { chips(entry) }
-      VStack(alignment: .leading, spacing: 4) { chips(entry) }
+    // At most 3 compact pills per row; ghost +☺ sits on the last chip row, never a new line.
+    let rows = Bridge.reactionRows(model.effectiveReactions(for: entry))
+    return VStack(alignment: .trailing, spacing: 4) {
+      ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+        HStack(spacing: 4) {
+          ForEach(row) { r in chipButton(r, on: entry.id) }
+          if index == rows.count - 1 {
+            reactionMenu(entry.id)
+              .scaleEffect(0.85).frame(width: 20, height: 20)
+              .accessibilityLabel("添加回应到 #\(entry.id)")
+          }
+        }
+      }
     }
   }
-  @ViewBuilder private func chips(_ e: Entry) -> some View {
-    ForEach(model.effectiveReactions(for: e)) { r in
-      Button {
-        model.react(r.emoji, to: e.id)
-      } label: {
-        Text("\(r.emoji) \(r.count)").monospacedDigit().lineLimit(1).fixedSize().font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
-          .background(
-            RoundedRectangle(cornerRadius: PanelGeometry.badge, style: .continuous).fill(
-              r.mine ? accent.opacity(0.12) : Color.white.opacity(0.09)))
-      }.buttonStyle(.plain).contentTransition(.numericText()).animation(.easeOut(duration: 0.15), value: r.count).accessibilityLabel(
-        "\(r.emoji)，\(r.count) 人，" + (r.mine ? "撤回回应" : "添加回应"))
+  private func chipButton(_ r: Reaction, on id: Int) -> some View {
+    Button { model.react(r.emoji, to: id) } label: {
+      Text("\(r.emoji) \(r.count)").monospacedDigit().lineLimit(1).fixedSize().font(.caption)
+        .foregroundStyle(ink)
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(Capsule().fill(r.mine ? Color(nsColor: PanelPalette.chipMineFill) : Color(nsColor: PanelPalette.surface)))
+        .overlay(Capsule().strokeBorder(
+          r.mine ? accent : Color(nsColor: PanelPalette.hairline), lineWidth: 1))
     }
+    .buttonStyle(QuietPressStyle(scale: 0.96))
+    .contentTransition(reduceMotion ? .identity : .numericText())
+    .animation(.easeOut(duration: 0.15), value: r.count)
+    .accessibilityLabel("\(r.emoji)，\(r.count) 人，" + (r.mine ? "撤回回应" : "添加回应"))
   }
   private func reactionMenu(_ id: Int?) -> some View {
     let failures = model.failedReactions.filter { $0.target == id }
@@ -541,66 +637,138 @@ struct PanelView: View {
       ForEach(symbols, id: \.self) { symbol in Button(symbol) { model.react(symbol, to: id) } }
     } label: {
       PendingGlyph(active: model.reactionPending(id)) { Image(systemName: failures.isEmpty ? "face.smiling" : "exclamationmark.circle")
-        .foregroundStyle(failures.isEmpty ? quiet : .orange).frame(width: 24, height: 21) }
+        .foregroundStyle(failures.isEmpty ? quiet : Color(nsColor: PanelPalette.coralInk)).frame(width: 24, height: 21) }
     }
     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(quiet)
     .accessibilityLabel(failures.isEmpty ? (id.map { "回应 #\($0)" } ?? "发送表情标记") : "回应失败，查看并重试")
     .help(failures.first?.message ?? (id == nil ? "发送表情标记" : "回应这条消息"))
   }
   private var composer: some View {
-    let replying = model.thread != nil
+    let replying = model.thread != nil || model.inlineReplyID != nil
     let comment = !replying && model.tab == .comments
     let key = model.draftKey
     let draft = Binding<String>(get: { model.drafts[key] ?? "" }, set: { model.drafts[key] = $0 })
     let hasDraft = !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     let enabled = model.canPost && hasDraft && model.pending == nil
     let placeholder = replying ? "写回复…" : comment ? "写评论…" : "向房间发言…"
-    return VStack(alignment: .leading, spacing: 4) {
-      if comment {
-        HStack(spacing: 8) {
-          Image(systemName: model.point == nil ? "square.2.layers.3d" : "mappin")
-          FitLabel(model.point != nil ? "画布位置" : model.selection.first ?? "选择图层或标记画布",
-                   font: .systemFont(ofSize: 10), color: PanelPalette.secondary)
-          if model.point != nil {
-            Button {
-              model.point = nil
-            } label: {
-              Image(systemName: "xmark")
-            }.buttonStyle(.plain).accessibilityLabel("取消画布位置")
-          }
-          Spacer()
-          Button("画布选点") { model.overlay.placeComment() }.lineLimit(1).fixedSize().buttonStyle(.plain).foregroundStyle(accent)
-            .disabled(!model.overlay.available)
-        }.font(.caption).foregroundStyle(quiet)
-      }
-      HStack(alignment: .center, spacing: 4) {
-        TextField(placeholder, text: draft).textFieldStyle(.plain).focused($composing)
-          .onSubmit { model.post() }.accessibilityLabel(placeholder)
-        Button { showEmojiPicker.toggle() } label: {
-          Image(systemName: "face.smiling").foregroundStyle(quiet).frame(width: 24, height: 28).contentShape(Rectangle())
+    let inputShape = Capsule(style: .continuous)
+    return VStack(alignment: .leading, spacing: 6) {
+      if let target = model.inlineReplyTarget {
+        HStack(spacing: 6) {
+          Image(systemName: "arrowshape.turn.up.left").font(.caption).foregroundStyle(accent)
+          Text("回复 \(target.name)").font(.caption).fontWeight(.medium).lineLimit(1).fixedSize()
+            .foregroundStyle(ink)
+          Text(target.body).font(.caption).lineLimit(1).foregroundStyle(quiet)
+          Spacer(minLength: 4)
+          Button { model.cancelInlineReply() } label: {
+            Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+              .frame(width: 22, height: 22).contentShape(Rectangle())
+          }.buttonStyle(QuietPressStyle()).accessibilityLabel("取消回复目标")
         }
-        .buttonStyle(.plain)
+        .padding(.leading, 10).padding(.trailing, 4).frame(height: 30)
+        .background(RoundedRectangle(cornerRadius: PanelGeometry.control, style: .continuous)
+          .fill(Color(nsColor: PanelPalette.raised)))
+        .overlay(RoundedRectangle(cornerRadius: PanelGeometry.control, style: .continuous)
+          .strokeBorder(Color(nsColor: PanelPalette.hairline)))
+      }
+      if comment && model.inlineReplyID == nil && model.commentNeedsChatFallback {
+        let canPick = Bridge.commentPointPickEnabled(spectator: model.spectator,
+                                                     overlayAvailable: model.overlay.available)
+        VStack(alignment: .leading, spacing: 4) {
+          SharedBody(
+            model.spectator ? "仅聊天模式不带画布点位；可切到「发言」，评论草稿会保留。" : "还没有评论点位：可先画布选点，或切到「发言」。",
+            font: .systemFont(ofSize: 11), color: PanelPalette.secondary, lines: 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          HStack(spacing: 14) {
+            Button("画布选点") { model.overlay.placeComment() }
+              .disabled(!canPick)
+              .foregroundStyle(canPick ? accent : Color(nsColor: PanelPalette.muted))
+              .accessibilityLabel("画布选点添加评论位置")
+            let switchTitle = Bridge.switchToChatTitle(drafts: model.drafts)
+            Button(switchTitle) {
+              model.drafts = Bridge.chatDraftsAfterSwitching(model.drafts)
+              model.choose(.chat)
+              composing = true
+            }.foregroundStyle(accent)
+              .accessibilityLabel(switchTitle)
+            Spacer(minLength: 0)
+          }.buttonStyle(QuietPressStyle()).font(.caption).lineLimit(1).fixedSize()
+        }
+        .padding(.vertical, 2)
+      }
+      HStack(alignment: .center, spacing: 8) {
+        // ref-2/ref-6: left rounded-square uispace emoji key.
+        Button { showEmojiPicker.toggle() } label: {
+          let emojiShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+          Image(systemName: "face.smiling").font(.system(size: 14, weight: .medium))
+            .foregroundStyle(Color(nsColor: PanelPalette.coralInk)).frame(width: 34, height: 34)
+            .background(emojiShape.fill(Color(nsColor: PanelPalette.coralSoft)))
+            .overlay(emojiShape.strokeBorder(Color(nsColor: PanelPalette.hairline)))
+        }
+        .buttonStyle(QuietPressStyle())
         .popover(isPresented: $showEmojiPicker) {
           EmojiPickerView { emoji in
             model.drafts[key] = (model.drafts[key] ?? "") + emoji
             showEmojiPicker = false
             composing = true
           }
+          .preferredColorScheme(.light)
         }
         .accessibilityLabel("插入表情")
         .help("插入表情")
+        // Middle capsule field with inline anchor chip (ref-5/ref-6); fixed hairline avoids focus jump.
+        HStack(spacing: 6) {
+          if comment && model.inlineReplyID == nil && !model.commentNeedsChatFallback {
+            HStack(spacing: 4) {
+              Image(systemName: model.point == nil ? "square.2.layers.3d" : "mappin")
+                .font(.system(size: 10)).foregroundStyle(accent)
+              FitLabel(model.point != nil ? "画布位置" : model.selection.first ?? "图层",
+                       font: .systemFont(ofSize: 10), color: PanelPalette.secondary)
+                .frame(maxWidth: 104)
+              Button {
+                model.point = nil
+              } label: {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                  .frame(width: 18, height: 18).contentShape(Rectangle())
+              }.buttonStyle(.plain).accessibilityLabel("取消画布位置").opacity(model.point == nil ? 0 : 1)
+                .disabled(model.point == nil).allowsHitTesting(model.point != nil)
+              Button { model.overlay.placeComment() } label: {
+                Image(systemName: "scope").font(.system(size: 10))
+                  .frame(width: 20, height: 20).contentShape(Rectangle())
+              }.buttonStyle(.plain).foregroundStyle(accent).help("画布选点")
+                .accessibilityLabel("画布选点").disabled(!model.overlay.available)
+            }
+            .padding(.leading, 8).padding(.trailing, 2).frame(height: 24)
+            .background(Capsule().fill(Color(nsColor: PanelPalette.raised)))
+            .layoutPriority(1)
+          }
+          TextField(placeholder, text: draft).textFieldStyle(.plain).focused($composing)
+            .foregroundStyle(ink)
+            .onSubmit { model.post() }.accessibilityLabel(placeholder)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12).frame(height: 34)
+        .background(inputShape.fill(Color(nsColor: PanelPalette.surface)))
+        .overlay(inputShape.strokeBorder(
+          composing ? accent : Color(nsColor: PanelPalette.hairline), lineWidth: 1))
+        .frame(maxWidth: .infinity)
+        // Coral/sage pair from ref-2: accentFill square-rounded send key with explicit ink arrow.
+        let sendShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         Button {
           model.post()
         } label: {
           PendingGlyph(active: model.pendingDraftKey == key) {
-            Text("发送").font(.system(size: 12, weight: .semibold))
-              .padding(.horizontal, 12).frame(height: 28)
+            Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
+              .foregroundStyle(enabled ? ink : Color(nsColor: PanelPalette.secondary))
           }
-          .foregroundStyle(enabled ? Color(nsColor: PanelPalette.background) : quiet)
-          .background(enabled ? accent : Color.primary.opacity(0.09), in: Capsule())
-        }.buttonStyle(.plain).disabled(!enabled)
+          .frame(width: 34, height: 34)
+          .background(sendShape.fill(enabled ? Color(nsColor: PanelPalette.accentFill) : Color(nsColor: PanelPalette.raised)))
+          .overlay(sendShape.strokeBorder(
+            enabled ? Color.clear : Color(nsColor: PanelPalette.hairline), lineWidth: 1))
+        }.buttonStyle(QuietPressStyle(scale: 0.94)).disabled(!enabled)
         .accessibilityLabel(replying ? "发送回复" : comment ? "发布评论" : "发送发言")
-      }.padding(.vertical, 4)
+        .help("发送")
+      }.padding(.vertical, 2)
       InlineIssue(message: model.draftFailures[key] ?? "", lines: 2, retry: model.canPost ? { model.post() } : nil, retrying: model.pendingDraftKey == key)
     }.padding(.horizontal, 16).padding(.vertical, 8)
   }

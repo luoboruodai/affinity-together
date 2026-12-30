@@ -203,8 +203,17 @@ enum NativeTypography {
     return NSFont(descriptor: descriptor, size: font.pointSize) ?? font
   }
 
+  /// Display-only @mention ranges (UTF-16); excludes email addresses and keeps source untouched.
+  static func mentionRanges(in text: String) -> [NSRange] {
+    guard let regex = try? NSRegularExpression(
+      pattern: #"(?<![\p{L}\p{N}@])@[\p{Han}\p{L}\p{N}_·]+"#) else { return [] }
+    let ns = text as NSString
+    return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).map(\.range)
+  }
+
   static func attributed(_ text: String, font: NSFont, color: NSColor,
-                         width: CGFloat, role: Role = .body) -> NSAttributedString {
+                         width: CGFloat, role: Role = .body,
+                         mentionColor: NSColor? = nil) -> NSAttributedString {
     let result = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
     let ns = text as NSString
     ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: .byParagraphs) {
@@ -242,19 +251,25 @@ enum NativeTypography {
         }
       }
     }
+    if let mentionColor {
+      for range in mentionRanges(in: text) {
+        result.addAttribute(.foregroundColor, value: mentionColor, range: range)
+      }
+    }
     return result
   }
 
   static func layout(_ text: String, font: NSFont, color: NSColor, width: CGFloat,
                      role: Role = .body, lines: Int = 0,
-                     truncation: NSLineBreakMode = .byTruncatingTail) -> Layout {
+                     truncation: NSLineBreakMode = .byTruncatingTail,
+                     mentionColor: NSColor? = nil) -> Layout {
     let available = max(1, width.isFinite ? width : 10_000_000)
     let paragraphs = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
     let chineseBody = role == .body && !paragraphs.isEmpty && paragraphs.allSatisfy {
       justifies($0, width: available, font: font)
     }
     let column = chineseBody ? max(font.pointSize, floor(available / font.pointSize) * font.pointSize) : available
-    let string = attributed(text, font: font, color: color, width: column, role: role)
+    let string = attributed(text, font: font, color: color, width: column, role: role, mentionColor: mentionColor)
     let phraseBreaks = LineBreaks(text, heading: role == .heading && isChineseContext(text))
     func measure(_ width: CGFloat) -> Layout {
       let breaks = LineBreaks(copying: phraseBreaks)
@@ -338,10 +353,11 @@ enum NativeTypography {
 final class NativeTextView: NSTextView {
   private var source = ""
   private var sourceFont = NSFont.systemFont(ofSize: 13)
-  private var sourceColor = NSColor.labelColor
+  private var sourceColor = PanelPalette.ink
   private var role: NativeTypography.Role = .body
   private var lineLimit = 0
   private var truncation: NSLineBreakMode = .byTruncatingTail
+  private var mentionColor: NSColor?
   private var measured: NativeTypography.Layout?
   private var layouts: [CGFloat: NativeTypography.Layout] = [:]
   private var ownedStorage: NSTextStorage?
@@ -374,9 +390,11 @@ final class NativeTextView: NSTextView {
 
   func configure(_ text: String, font: NSFont, color: NSColor, role: NativeTypography.Role = .body,
                  lines: Int = 0, selectable: Bool = false,
-                 truncation: NSLineBreakMode = .byTruncatingTail) {
+                 truncation: NSLineBreakMode = .byTruncatingTail,
+                 mentionColor: NSColor? = nil) {
     let changed = text != source || !font.isEqual(sourceFont) || !color.isEqual(sourceColor) ||
-      role != self.role || lines != lineLimit || truncation != self.truncation
+      role != self.role || lines != lineLimit || truncation != self.truncation ||
+      mentionColor != self.mentionColor
     let selectionChanged = isSelectable != selectable
     if !changed && !selectionChanged && measured != nil { return }
     source = text
@@ -385,6 +403,7 @@ final class NativeTextView: NSTextView {
     self.role = role
     lineLimit = lines
     self.truncation = truncation
+    self.mentionColor = mentionColor
     if changed { layouts.removeAll() }
     isSelectable = selectable
     setAccessibilityRole(selectable ? .textArea : .staticText)
@@ -401,7 +420,8 @@ final class NativeTextView: NSTextView {
   private func layout(width: CGFloat) -> NativeTypography.Layout {
     if let cached = layouts[width] { return cached }
     let value = NativeTypography.layout(source, font: sourceFont, color: sourceColor,
-                                       width: width, role: role, lines: lineLimit, truncation: truncation)
+                                       width: width, role: role, lines: lineLimit, truncation: truncation,
+                                       mentionColor: mentionColor)
     if layouts.count >= 6 { layouts.removeAll() }
     layouts[width] = value
     return value
@@ -443,10 +463,11 @@ private struct SharedNativeText: NSViewRepresentable {
   var lines = 0
   var selectable = false
   var truncation: NSLineBreakMode = .byTruncatingTail
+  var mentionColor: NSColor? = nil
   func makeNSView(context: Context) -> NativeTextView { NativeTextView() }
   func updateNSView(_ view: NativeTextView, context: Context) {
     view.configure(text, font: font, color: color, role: role, lines: lines,
-                   selectable: selectable, truncation: truncation)
+                   selectable: selectable, truncation: truncation, mentionColor: mentionColor)
   }
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: NativeTextView, context: Context) -> CGSize? {
     let width = max(1, proposal.width ?? 10_000_000)
@@ -460,11 +481,15 @@ struct SharedBody: View {
   let color: NSColor
   let lines: Int
   let selectable: Bool
-  init(_ text: String, font: NSFont, color: NSColor, lines: Int = 0, selectable: Bool = false) {
-    self.text = text; self.font = font; self.color = color; self.lines = lines; self.selectable = selectable
+  let highlightMentions: Bool
+  init(_ text: String, font: NSFont, color: NSColor, lines: Int = 0, selectable: Bool = false,
+       highlightMentions: Bool = false) {
+    self.text = text; self.font = font; self.color = color; self.lines = lines
+    self.selectable = selectable; self.highlightMentions = highlightMentions
   }
   var body: some View {
-    SharedNativeText(text: text, font: font, color: color, lines: lines, selectable: selectable)
+    SharedNativeText(text: text, font: font, color: color, lines: lines, selectable: selectable,
+                     mentionColor: highlightMentions ? PanelPalette.accentText : nil)
   }
 }
 
