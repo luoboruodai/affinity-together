@@ -24,5 +24,7 @@ await writeFile(path.join(resources,"room-service.txt"),service+"\n");
 for(const file of ["node.exe","LICENSE"]) await copyFile(path.join(runtime,file),path.join(dest,"runtime",file));
 await copyFile(path.join(project,"examples","会合.svg"),path.join(dest,"会合.svg"));
 await copyFile(path.join(project,"windows","使用说明.md"),path.join(dest,"使用说明.md"));
+if ((await import("node:fs")).existsSync(path.join(project,"windows","assets"))) await cp(path.join(project,"windows","assets"),path.join(resources,"assets"),{recursive:true});
+if ((await import("node:fs")).existsSync(path.join(project,"windows","assets","icon.ico"))) await copyFile(path.join(project,"windows","assets","icon.ico"),path.join(dest,"icon.ico"));
 await copyFile(path.join(project,"relay","README.md"),path.join(dest,"房间服务.md"));
 console.log(dest);

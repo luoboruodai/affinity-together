@@ -37,6 +37,11 @@ cp native/budoux/{zh-hans.json,zh-hant.json,LICENSE,NOTICE} "$resources/budoux/"
 cp core/*.mjs "$resources/core/"
 cp core/*.json "$resources/core/"
 cp native/uispace-LICENSE.txt "$resources/uispace-LICENSE.txt"
+if [ -d native/kubai-icons ]; then cp -R native/kubai-icons "$resources/kubai-icons"; fi
+if [ -f native/AppIcon.icns ]; then
+  cp native/AppIcon.icns "$resources/AppIcon.icns"
+  plutil -replace CFBundleIconFile -string AppIcon "$bundle/Contents/Info.plist"
+fi
 cp -R host/. "$resources/host/"
 if [ -n "${TOGETHER_NODE_DIST:-}" ]; then
   test -x "$TOGETHER_NODE_DIST/bin/node"

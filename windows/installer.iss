@@ -11,6 +11,7 @@
 AppId={{E8E38BCD-B818-4F99-9EB3-32B6A517C692}
 AppName=Affinity Together
 AppVersion={#AppVersion}
+SetupIconFile={#SourceDir}\icon.ico
 AppPublisher=Affinity Together
 DefaultDirName={localappdata}\Programs\Affinity Together
 DefaultGroupName=Affinity Together
