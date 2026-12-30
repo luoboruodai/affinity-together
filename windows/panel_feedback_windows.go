@@ -352,6 +352,10 @@ func (p *panel) entrySummary(e map[string]any) string {
 }
 
 func (p *panel) syncTitle() {
+	if p.spectator {
+		p.text(titleID, "仅聊天 · 文档不同")
+		return
+	}
 	title := p.title
 	if title == "" || title == "<未命名>" {
 		title = "未命名文档"

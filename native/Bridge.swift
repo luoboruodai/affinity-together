@@ -77,6 +77,8 @@ final class Bridge: ObservableObject {
   @Published var title = ""
   @Published var status = ""
   @Published var pause = ""
+  @Published var spectator = false
+  @Published var chatOnlyJoin = false
   @Published var error = ""
   @Published var inviteError = ""
   @Published var draftFailures: [String: String] = [:]
@@ -334,6 +336,7 @@ final class Bridge: ObservableObject {
       connected = true
       error = ""
       pause = ""
+      spectator = v["spectator"] as? Bool ?? false
       status = ""
       me = v["id"] as? String ?? ""
       title = v["title"] as? String ?? ""
@@ -343,6 +346,7 @@ final class Bridge: ObservableObject {
         if let k = a["name"], let value = a["token"] { alternatives[k] = value }
       }
     case "left":
+      spectator = false
       ownsRoom = false
       roomClosed = false; syncStage = ""; restoring = false; leaving = false; stage = ""
       transferTotal = 0; transferLoaded = 0; transferETA = nil
@@ -461,7 +465,8 @@ final class Bridge: ObservableObject {
       }
       let s = v["selection"] as? [String] ?? []
       if selection != s { selection = s }
-      let msg = v["paused"] as? String ?? ""
+      spectator = v["spectator"] as? Bool ?? false
+      let msg = spectator ? "" : (v["paused"] as? String ?? "")
       let net = v["status"] as? String ?? ""
       if pause != msg { pause = msg }
       if status != net { status = net }
@@ -507,6 +512,7 @@ final class Bridge: ObservableObject {
       "op": "start", "mode": mode, "name": name, "transport": "relay",
       "relayURL": relayURL.trimmingCharacters(in: .whitespacesAndNewlines),
       "token": token.trimmingCharacters(in: .whitespacesAndNewlines),
+      "allowAnyBaseline": true, "allowSpectatorFallback": true, "relaxedJoin": chatOnlyJoin,
     ])
   }
   func cancelStart() { if busy { send(["op": "cancel"]) } }

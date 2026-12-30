@@ -68,6 +68,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
       withTitle: "仅随 Affinity 显示（切走时收起）", action: #selector(toggleHideOnOtherApp(_:)),
       keyEquivalent: "")
     hideOther.state = .off
+    let chatOnly = menu.addItem(
+      withTitle: "加入时不下载工程（仅聊天）", action: #selector(toggleChatOnlyJoin(_:)),
+      keyEquivalent: "")
+    chatOnly.state = bridge.chatOnlyJoin ? .on : .off
     #if TOGETHER_TUNING
     menu.addItem(withTitle: "动效调试", action: #selector(tuneMotion), keyEquivalent: "")
     #endif
@@ -115,6 +119,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     bridge.noteRead()
   }
   func windowWillClose(_ notification: Notification) { userHidden = true }
+  @objc func toggleChatOnlyJoin(_ item: NSMenuItem) {
+    bridge.chatOnlyJoin.toggle()
+    item.state = bridge.chatOnlyJoin ? .on : .off
+  }
   @objc func toggleHideOnOtherApp(_ item: NSMenuItem) {
     hideOnOtherApp.toggle()
     item.state = hideOnOtherApp ? .on : .off

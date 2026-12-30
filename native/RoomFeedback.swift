@@ -14,17 +14,17 @@ struct RoomStatusButton: View {
   }
   var body: some View {
     let aligned = model.overlay.rect != nil
-    let title = model.leaving && !WaitStyle.full ? "正在离开" : issue.isEmpty ? (aligned ? "已对齐" : "对齐画布") :
+    let title = model.spectator ? "仅聊天" : model.leaving && !WaitStyle.full ? "正在离开" : issue.isEmpty ? (aligned ? "已对齐" : "对齐画布") :
       (!model.pause.isEmpty ? "同步暂停" : !model.syncStage.isEmpty && issue == model.syncStage ? "正在同步" : "连接提示")
     Button {
-      if issue.isEmpty { model.overlay.calibrate() } else { details.toggle() }
+      if model.spectator { return } else if issue.isEmpty { model.overlay.calibrate() } else { details.toggle() }
     } label: {
-      Label(title, systemImage: issue.isEmpty ? "scope" : "exclamationmark.circle")
+      Label(title, systemImage: model.spectator ? "bubble.left.and.bubble.right" : (issue.isEmpty ? "scope" : "exclamationmark.circle"))
         .font(.caption).lineLimit(1).fixedSize()
         .frame(width: 72, height: 28, alignment: .trailing).contentShape(Rectangle())
     }.buttonStyle(.plain)
-      .disabled(issue.isEmpty && !model.overlay.available)
-      .foregroundStyle(issue.isEmpty ? Color(nsColor: aligned ? PanelPalette.secondary : PanelPalette.accent) : .orange)
+      .disabled(!model.spectator && issue.isEmpty && !model.overlay.available)
+      .foregroundStyle(model.spectator ? Color(nsColor: PanelPalette.accent) : (issue.isEmpty ? Color(nsColor: aligned ? PanelPalette.secondary : PanelPalette.accent) : .orange))
       .help(issue.isEmpty ? model.alignment : issue)
       .accessibilityHint(issue.isEmpty ? model.alignment : issue)
       .popover(isPresented: $details) {

@@ -65,7 +65,7 @@ export async function serveRelay({ publicURL, bind = "127.0.0.1", port = 0, tls,
       let result;
       if (req.url === prefix + "/together/v1" && body.op === "create") {
         if (rooms.size >= maxRooms) throw Error("中继房间已满，请稍后再试");
-        const room = createRoom(validateBoard(body.board));
+        const room = createRoom(validateBoard(body.board), { allowAnyBaseline: body.allowAnyBaseline === true });
         const id = secret(18), ownerKey = secret(24);
         const document=body.document===undefined ? null : documentInfo(body.document);
         let code;

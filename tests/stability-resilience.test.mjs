@@ -87,19 +87,45 @@ test("brief host step network timeouts do not permanently pause layer sync", asy
   s.ended = true;
 });
 
-test("main.mjs stays alive on idle input and exits 0 on stdin close", async () => {
-  const bundled = new URL("../../node-dist/bin/node", import.meta.url).pathname;
-  const nodeBin = existsSync(bundled) ? bundled : "/Users/user/Applications/Affinity Together Hotbox.app/Contents/Helpers/node";
-  const proc = spawn(nodeBin, ["core/main.mjs"], { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["pipe", "pipe", "pipe"] });
-  let buf = "";
-  proc.stdout.on("data", d => { buf += d.toString(); });
-  await new Promise(r => setTimeout(r, 250));
-  assert.ok(buf.includes('"type":"ready"'), "helper must report ready");
+test("main.mjs stays alive on idle input and exits 0 on stdin close", async (t) => {
+  const { createInterface } = await import("node:readline");
+  const nodeBin = "/Users/user/Applications/Affinity Together Hotbox.app/Contents/Helpers/node";
+  const proc = spawn(nodeBin, ["core/main.mjs"], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  t.after(() => { if (proc.exitCode === null) proc.kill("SIGKILL"); });
+  const rl = createInterface({ input: proc.stdout });
+  const queue = [];
+  const waiters = [];
+  rl.on("line", line => {
+    try {
+      const msg = JSON.parse(line);
+      const w = waiters.shift();
+      if (w) w(msg); else queue.push(msg);
+    } catch {}
+  });
+  const nextMessage = (predicate) => {
+    const idx = queue.findIndex(predicate);
+    if (idx >= 0) return Promise.resolve(queue.splice(idx, 1)[0]);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error("timed out waiting for helper message")), 8000);
+      waiters.push(msg => {
+        clearTimeout(timer);
+        if (predicate(msg)) resolve(msg); else { queue.push(msg); resolve(nextMessage(predicate)); }
+      });
+    });
+  };
+  const ready = await nextMessage(m => m.type === "ready");
+  assert.ok(ready, "helper must report ready");
   proc.stdin.write(JSON.stringify({ op: "say", kind: "chat", text: "hi" }) + "\n");
-  await new Promise(r => setTimeout(r, 150));
-  assert.ok(buf.includes("请先加入房间"), "invalid command returns structured error");
+  const err = await nextMessage(m => m.type === "error");
+  assert.match(err.message, /请先加入房间/);
   assert.equal(proc.exitCode, null, "helper must still be running");
   proc.stdin.end();
-  const [code] = await once(proc, "close");
+  const [code] = await Promise.race([
+    once(proc, "close"),
+    new Promise((_, reject) => setTimeout(() => { proc.kill("SIGKILL"); reject(Error("close timeout")); }, 8000)),
+  ]);
   assert.equal(code, 0);
 });

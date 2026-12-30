@@ -14,6 +14,31 @@ export const base64url = bytes => btoa(String.fromCharCode(...bytes)).replaceAll
 export const roomSecret = (size = 24) => base64url(crypto.getRandomValues(new Uint8Array(size)));
 const clean = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 const emojis = ["👍", "❤️", "🎉", "👀", "✅"];
+const cleanAffinityVersion = (v) => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const version = clean(v.version, 24), build = clean(v.build, 24), platform = clean(v.platform, 16);
+  return version || build || platform ? { version, build, platform } : null;
+};
+const cleanView = (v) => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const nums = [v.spread, v.zoom, v.cx, v.cy];
+  if (!nums.every(n => Number.isFinite(n))) return null;
+  if (!Number.isInteger(v.spread) || v.spread < 0 || v.spread > 100000) return null;
+  if (v.zoom < 5 || v.zoom > 2000 || Math.abs(v.cx) > 1e7 || Math.abs(v.cy) > 1e7) return null;
+  return { spread: v.spread, zoom: Math.round(v.zoom * 100) / 100, cx: Math.round(v.cx * 1000) / 1000, cy: Math.round(v.cy * 1000) / 1000 };
+};
+const cleanFonts = (v) => {
+  if (!Array.isArray(v)) return null;
+  const out = [], seen = new Set();
+  for (const item of v) {
+    if (typeof item !== "string") continue;
+    const name = item.trim().slice(0, 80);
+    if (!name || seen.has(name)) continue;
+    seen.add(name); out.push(name);
+    if (out.length >= 150) break;
+  }
+  return out.length ? out : null;
+};
 export const roomPoint = (p) =>
   p && [p.x, p.y].every((n) => Number.isFinite(n) && n >= 0 && n <= 1)
     ? { x: p.x, y: p.y }
@@ -22,7 +47,8 @@ export const roomPoint = (p) =>
 export const inviteError = message => Object.assign(new Error(message), { field: "invite" });
 
 // Stateful room protocol shared by the desktop relay and the hosted Worker.
-export function roomState(board, { roomKey, base, currentSignature, saved }) {
+export function roomState(board, { roomKey, base, currentSignature, saved, allowAnyBaseline = false }) {
+  const allowRelaxed = allowAnyBaseline || saved?.allowAnyBaseline === true;
   const members = new Map(saved?.members);
   const delivered = new WeakMap();
   for (const [key, member] of members) delivered.set(member, new Set(saved.receipts?.[key]));
@@ -72,24 +98,43 @@ export function roomState(board, { roomKey, base, currentSignature, saved }) {
       if (Date.now() - m.seen > 120000) members.delete(key);
     if (body.op === "join") {
       if (body.invite !== roomKey) throw inviteError("令牌错误或房间已关闭");
-      if (body.baseline !== base && body.baseline !== currentSignature(board))
-        throw Error("两端文档基线不同。请打开同一原始文件的副本和相同跨页");
+      const relaxed = allowRelaxed && body.relaxed === true;
+      if (!relaxed && body.baseline !== base && body.baseline !== currentSignature(board))
+        throw Object.assign(Error("两端文档基线不同。请打开同一原始文件的副本和相同跨页"), { code: "BASELINE_MISMATCH" });
       if (members.size >= colors.length) throw Error("房间已满（8 人）");
       const name = clean(body.name, 32);
       if (!name) throw Error("请输入昵称");
       const used = new Set([...members.values()].map(m => m.color));
       const m = { id: crypto.randomUUID(), name, color: colors.find(c => !used.has(c)),
-        selection: [], cursor: null, action: "已加入", seen: Date.now(), edits: [] };
+        selection: [], cursor: null, action: relaxed ? "已加入（仅聊天）" : "已加入", seen: Date.now(), edits: [],
+        ...(relaxed ? { spectator: true } : {}) };
+      const ver = cleanAffinityVersion(body.affinityVersion);
+      if (ver) m.affinityVersion = ver;
+      const fonts = cleanFonts(body.fonts);
+      if (fonts) m.fonts = fonts;
+      if (!relaxed) { const vw = cleanView(body.view); if (vw) m.view = vw; }
       const key = roomSecret(); members.set(key, m);
       delivered.set(m, new Set());
-      event(m, "event", "加入房间");
-      return { id: m.id, key, ...state(-1, -1, m) };
+      event(m, "event", relaxed ? "加入房间（仅聊天）" : "加入房间");
+      return { id: m.id, key, ...(relaxed ? { spectator: true } : {}), ...state(-1, -1, m) };
     }
     const m = members.get(auth);
     if (!m) throw Error("会话已结束，请重新加入");
     m.seen = Date.now();
     const layer = i => Number.isInteger(i) && i >= 0 && i < board.layers.length;
     if (body.op === "sync") {
+      if (Object.hasOwn(body, "affinityVersion")) {
+        const ver = cleanAffinityVersion(body.affinityVersion);
+        if (ver) m.affinityVersion = ver; else delete m.affinityVersion;
+      }
+      if (Object.hasOwn(body, "view")) {
+        const vw = m.spectator ? null : cleanView(body.view);
+        if (vw) m.view = vw; else delete m.view;
+      }
+      if (Object.hasOwn(body, "fonts")) {
+        const fs = cleanFonts(body.fonts);
+        if (fs) m.fonts = fs; else delete m.fonts;
+      }
       if (Object.hasOwn(body, "cursor")) m.cursor = roomPoint(body.cursor);
       if (typeof body.interaction === "boolean") {
         if (body.interaction && m.interaction !== true && m.actionKind === "edit") {
@@ -163,7 +208,7 @@ export function roomState(board, { roomKey, base, currentSignature, saved }) {
     return state(body.rev, body.feedSeq, m);
   }
   function snapshot() {
-    return { board, base, members: [...members], entries: [...entries], activity, rev, sequence, clock,
+    return { board, base, allowAnyBaseline: allowRelaxed, members: [...members], entries: [...entries], activity, rev, sequence, clock,
       receipts: Object.fromEntries([...members].map(([key, m]) => [key, [...delivered.get(m)]])),
       reactions: [...reactions].map(([id, pairs]) => [id, [...pairs].map(([e, authors]) => [e, [...authors]])]) };
   }

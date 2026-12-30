@@ -15,6 +15,9 @@ export class Session {
     this.abort = new AbortController();
     this.paused = "";
     this.status = "";
+    this.spectator = false;
+    this.affinityVersion = null;
+    this.localView = null;
     this.peers = [];
     this.feed = [];
     this.entries = [];
@@ -47,10 +50,12 @@ export class Session {
     try { return await task(); }
     finally { clearTimeout(timer); if (shown) this.progress("sync", stage, "", false); }
   }
-  async start({ mode, name, token, address, port, transport = "direct", relayURL: configuredRelay }) {
+  async start({ mode, name, token, address, port, transport = "direct", relayURL: configuredRelay,
+    relaxedJoin = false, allowSpectatorFallback = false, allowAnyBaseline = false }) {
     if (!["create", "join"].includes(mode)) throw Error("房间操作无效");
     const signal = this.abort.signal, fileRoom = mode === "create" && transport === "relay" && typeof this.host.exportDocument === "function";
     let opened, received, remoteDocName = "";
+    const skipCopy = mode === "join" && relaxedJoin === true;
     if (mode === "create" && transport === "relay" || mode === "join" && isRoomCode(token))
       this.relayURL = relayURL(configuredRelay);
     if (mode === "join" && isRoomCode(token)) {
@@ -59,25 +64,43 @@ export class Session {
       this.endpoint = decodeInvite(room.token);
       if (room.document && typeof room.document.name === "string") remoteDocName = room.document.name;
       if (this.endpoint.relayURL !== this.relayURL) throw Error("房间服务返回了不同的文档地址");
-      this.progress("start","downloadingDocument","正在接收房主的文档…");
-      received = true;
-      opened = await receiveCopy(this.host,this.endpoint,room.document,signal,() =>
-        this.progress("start","openingDocument","正在 Affinity 中打开房间文档…"),
-        stats => this.progress("start","downloadingDocument","正在接收房主的文档…",true,stats));
+      if (!skipCopy) {
+        this.progress("start","downloadingDocument","正在接收房主的文档…");
+        received = true;
+        opened = await receiveCopy(this.host,this.endpoint,room.document,signal,() =>
+          this.progress("start","openingDocument","正在 Affinity 中打开房间文档…"),
+          stats => this.progress("start","downloadingDocument","正在接收房主的文档…",true,stats));
+      }
     } else if (mode === "join") this.endpoint = decodeInvite(token);
     this.checkActive();
     this.progress("start","readingDocument","正在读取 Affinity 文档…");
-    const snap = await this.waiting(fileRoom || received ? this.host.snapshot({preview:false}) : this.host.snapshot());
+    let snap = null;
+    try {
+      snap = await this.waiting(fileRoom || received ? this.host.snapshot({preview:false}) : this.host.snapshot());
+    } catch (e) {
+      if (!skipCopy) throw e;
+    }
     this.checkActive();
-    if (opened && snap.documentId !== opened) throw Error("活动文档已切换，请重新加入房间");
-    this.local = boardOf(snap);
-    // New rooms verify the exact file bytes; legacy rooms use a spread preview.
-    if (!fileRoom && !received && snap.preview) this.local.art = signature(snap.preview);
-    this.doc = snap.documentId;
-    this.title = snap.title;
+    const hasUsableSnap = !!(snap && snap.documentId && Array.isArray(snap.layers) && snap.layers.length && snap.bounds);
+    if (opened && (!snap || snap.documentId !== opened)) throw Error("活动文档已切换，请重新加入房间");
+    if (hasUsableSnap) {
+      this.local = boardOf(snap);
+      if (!fileRoom && !received && snap.preview) this.local.art = signature(snap.preview);
+      this.doc = snap.documentId;
+      this.title = snap.title;
+      this.spread = snap.spreadIndex ?? 0;
+      if (snap.appVersion || snap.appBuild) this.affinityVersion = { version: String(snap.appVersion || ""), build: String(snap.appBuild || ""), platform: String(snap.platform || "") };
+    } else {
+      // Spectator-only fallback when local Affinity has no usable document open.
+      snap = { documentId: "spectator-local", selected: [], layers: [] };
+      this.local = { spread: 0, bounds: { x: 0, y: 0, width: 1000, height: 1000 },
+        layers: [{ parent: -1, kind: "ShapeNode", group: false, movable: false, locked: false, x: 0, y: 0, width: 100, height: 100, name: "未绑定工程", visible: true }] };
+      this.doc = snap.documentId;
+      this.title = "未绑定工程（仅聊天）";
+      this.spread = 0;
+    }
     const remoteTitle = remoteDocName.replace(/\.afpackage$/i, "").trim();
-    if (remoteTitle) this.title = remoteTitle;
-    this.spread = snap.spreadIndex ?? 0;
+    if (remoteTitle && !this.spectator && received) this.title = remoteTitle;
     if (mode === "create") {
       this.progress("start", "creatingRoom", transport === "relay" ? "正在建立 HTTPS 公网房间…" : "正在建立局域网房间…");
       if (transport === "relay") {
@@ -87,7 +110,7 @@ export class Session {
             this.progress("start","sharingDocument","正在准备房主的文档副本…");
             copy = await exportCopy(this.host,snap,signal);
           }
-          const created = await call(this.relayURL,{op:"create",board:this.local,...(copy ? {document:copy.document} : {})},undefined,{signal,timeout:15000});
+          const created = await call(this.relayURL,{op:"create",board:this.local,...(allowAnyBaseline ? {allowAnyBaseline:true} : {}),...(copy ? {document:copy.document} : {})},undefined,{signal,timeout:15000});
           this.endpoint = decodeInvite(created.token);
           this.ownerKey = created.ownerKey;
           this.relay = { close: () => call(this.endpoint.origin, { op: "destroy" }, this.ownerKey) };
@@ -100,7 +123,7 @@ export class Session {
           this.invite = copy ? created.code : created.token;
         } finally { if (copy) await copy.remove(); }
       } else {
-        this.relay = await serve(structuredClone(this.local), { address, port });
+        this.relay = await serve(structuredClone(this.local), { address, port, allowAnyBaseline });
         this.invite = this.relay.token;
         this.alternatives = this.relay.alternatives;
         this.endpoint = this.relay.local;
@@ -108,22 +131,48 @@ export class Session {
     } else this.invite = token;
     this.checkActive();
     this.progress("start", "joiningRoom", "正在验证文档并加入房间…");
-    const result = await call(this.endpoint.origin, {
+    const doJoin = (relaxed) => call(this.endpoint.origin, {
       op: "join", name, invite: this.endpoint.key, baseline: signature(this.local),
+      ...(relaxed ? { relaxed: true } : {}),
+      ...(this.affinityVersion ? { affinityVersion: this.affinityVersion } : {}),
       ...(this.ownerKey ? { ownerKey: this.ownerKey } : {}),
     }, undefined, { signal: this.abort.signal });
+    let result;
+    if (relaxedJoin) {
+      try { result = await doJoin(true); }
+      catch (e) {
+        if (e.code === "BASELINE_MISMATCH") throw Error("该房间暂未开启「允许不同工程仅聊天加入」，请改用普通加入，或让房主开启允许后再试");
+        throw e;
+      }
+      if (result.spectator !== true) this.spectator = false;
+    } else {
+      try { result = await doJoin(false); }
+      catch (e) {
+        if (e.code !== "BASELINE_MISMATCH" || !allowSpectatorFallback) throw e;
+        // Automatic chat-only fallback: re-anchor to current local document without touching it.
+        try {
+          const fresh = await this.host.snapshot({ preview: false });
+          if (fresh && fresh.documentId && fresh.layers?.length && fresh.bounds) {
+            this.local = boardOf(fresh); this.doc = fresh.documentId; this.title = fresh.title; this.spread = fresh.spreadIndex ?? 0;
+            if (fresh.appVersion || fresh.appBuild) this.affinityVersion = { version: String(fresh.appVersion || ""), build: String(fresh.appBuild || ""), platform: String(fresh.platform || "") };
+          }
+        } catch {}
+        try { result = await doJoin(true); } catch { throw e; }
+      }
+    }
+    this.spectator = result.spectator === true;
     this.key = result.key;
     this.checkActive();
     this.id = result.id;
     this.accept(result);
     this.record(snap);
     this.emit({ type: "joined", id: this.id, ownsRoom: Boolean(this.relay), token: this.invite,
-      alternatives: this.alternatives || [], title: this.title, bounds: this.local.bounds,
+      alternatives: this.alternatives || [], title: this.title, bounds: this.local.bounds, spectator: this.spectator,
       transport: this.endpoint.transport || "direct", relayURL: this.endpoint.relayURL || "" });
     this.progress("start", "complete", "", false);
     this.publish();
     this.schedulePresence();
-    this.scheduleHost();
+    if (!this.spectator) this.scheduleHost();
   }
   record(snap) {
     this.snap = snap;
@@ -190,13 +239,19 @@ export class Session {
       }
       return true;
     };
-    const peers = this.peers.map(p => ({
+    const myVer = String(this.affinityVersion?.version || "");
+    const peers = this.peers.map(p => {
+      const peerVer = String(p.affinityVersion?.version || "");
+      const verTag = peerVer && myVer && peerVer !== myVer ? "版本 " + peerVer : "";
+      return {
       ...p,
+      action: verTag ? (p.action ? p.action + " · " : "") + verTag : p.action,
       boxes: p.selection.filter(visible).map(i => this.local.layers[i]).map(box),
       editBoxes: (p.edits || []).filter(edit => !p.selection.includes(edit.index) && visible(edit.index))
         .map(edit => ({ ...box(this.local.layers[edit.index]), index: edit.index,
           time: edit.time, text: edit.text })),
-    }));
+      };
+    });
     const names = this.local.layers.map(l => l.name || "未命名图层");
     const layerName = entry => ({ ...entry, layer: entry.index != null ? names[entry.index] : undefined });
     const feed = this.feed.map(layerName), entries = this.entries.map(layerName);
@@ -248,11 +303,12 @@ export class Session {
       feed,
       entries,
       marks,
-      paused: this.paused,
+      paused: this.spectator ? "" : this.paused,
       status: this.status,
+      spectator: this.spectator,
       roomClosed: this.roomClosed === true,
-      selection: this.selection.map((i) => names[i]),
-      calibratable: !!this.snap && !this.paused && !this.status,
+      selection: this.spectator ? [] : this.selection.map((i) => names[i]),
+      calibratable: !this.spectator && !!this.snap && !this.paused && !this.status,
     };
     const fingerprint = JSON.stringify(update);
     if (fingerprint !== this.lastPublished) {
@@ -266,9 +322,11 @@ export class Session {
       try {
         const r = await this.request({
           op: "sync",
-          cursor: this.paused ? null : this.cursor,
-          selection: this.paused ? [] : this.selection,
-          interaction: !this.paused && this.interaction,
+          cursor: this.spectator || this.paused ? null : this.cursor,
+          selection: this.spectator || this.paused ? [] : this.selection,
+          interaction: !this.spectator && !this.paused && this.interaction,
+          ...(this.affinityVersion ? { affinityVersion: this.affinityVersion } : {}),
+          ...(!this.spectator && this.localView ? { view: this.localView } : {}),
         });
         this.accept(r);
         this.status = "";
@@ -370,6 +428,9 @@ export class Session {
     }
     this.local = local;
     this.record(current);
+  }
+  setLocalView(view) {
+    this.localView = view && typeof view === "object" ? { spread: view.spread, zoom: view.zoom, cx: view.cx, cy: view.cy } : null;
   }
   async say(kind, text, target, at, requestId) {
     if (kind === "reply" && !this.capabilities.replies)

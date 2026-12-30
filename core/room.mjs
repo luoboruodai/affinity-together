@@ -35,12 +35,12 @@ export function decodeInvite(value) {
     ? { origin: origin + "/rooms/" + room, key, transport: "relay", relayURL: origin }
     : { origin, key };
 }
-export function createRoom(board, { roomKey = roomSecret() } = {}) {
-  return roomState(board, { roomKey, base: signature(board), currentSignature: signature });
+export function createRoom(board, { roomKey = roomSecret(), allowAnyBaseline = false } = {}) {
+  return roomState(board, { roomKey, base: signature(board), currentSignature: signature, allowAnyBaseline });
 }
 
-export async function serve(board, { address, port = 0, bind = "0.0.0.0" } = {}) {
-  const { handle, roomKey } = createRoom(board);
+export async function serve(board, { address, port = 0, bind = "0.0.0.0", allowAnyBaseline = false } = {}) {
+  const { handle, roomKey } = createRoom(board, { allowAnyBaseline });
   const server = http.createServer(async (req, res) => {
     res.setHeader("Content-Type", "application/json;charset=utf-8");
     res.setHeader("Cache-Control", "no-store");

@@ -26,7 +26,7 @@ async function create(env, origin, body) {
   const db = env.DB, board = validateBoard(body.board), base = await digest(board);
   const doc = body.document === undefined ? null : documentInfo(body.document);
   const id = roomSecret(18), roomKey = roomSecret(), ownerKey = roomSecret();
-  const state = JSON.stringify(roomState(board, {roomKey, base}).snapshot());
+  const state = JSON.stringify(roomState(board, {roomKey, base, allowAnyBaseline: body.allowAnyBaseline === true}).snapshot());
   const now = Date.now();
   if (env.BUCKET) await sweep(env);
   for (let attempt=0; attempt<4; attempt++) {

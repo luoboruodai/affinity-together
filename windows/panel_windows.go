@@ -77,6 +77,7 @@ type panel struct {
 	cvs                                                              *canvas
 	ready, joined, joining, busy, leaving, owner, closed, recovering, stateLoaded bool
 	me, token, title, status, issue, stage, tab, notice                           string
+	spectator                                                      bool
 	transferLoaded, transferTotal, transferETA                                    int
 	thread                                                                        int
 	point                                                                         map[string]any
@@ -319,7 +320,7 @@ func (p *panel) action(id int) {
 		p.stage = "正在准备房间"
 		p.busy = true
 		p.issue = ""
-		p.bridge.send(map[string]any{"op": "start", "mode": mode, "name": name, "transport": "relay", "relayURL": roomOrigin, "token": token})
+		p.bridge.send(map[string]any{"op": "start", "mode": mode, "name": name, "transport": "relay", "relayURL": roomOrigin, "token": token, "allowAnyBaseline": true, "allowSpectatorFallback": true})
 		p.render(false)
 	case cancelID:
 		if p.busy {
@@ -547,7 +548,12 @@ func (p *panel) update(m map[string]any) {
 		}
 		p.feed = objs(m["feed"])
 		p.selected, _ = m["selection"].([]any)
+		p.spectator = yes(m, "spectator")
 		p.status = str(m, "paused")
+		if p.spectator {
+			p.status = ""
+		}
+		p.syncTitle()
 		if p.status == "" {
 			p.status = str(m, "status")
 		}
@@ -615,6 +621,7 @@ func (p *panel) update(m map[string]any) {
 		p.transferLoaded = 0
 		p.transferETA = 0
 	case "left", "stopped":
+		p.spectator = false
 		p.initialAlignment = false
 		p.cvs.close()
 		p.joined = false

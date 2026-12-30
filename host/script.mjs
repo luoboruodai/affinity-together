@@ -41,7 +41,14 @@ function run(request) {
       });
     }
     visit(spread, []);
-    const value = { documentId: String(doc.sessionUuid), title: String(doc.title || doc.name || ''),
+    let appVersion = '', appBuild = '', platform = '';
+    try {
+      const { Application } = require('/application.js');
+      appVersion = String(Application.version || '');
+      appBuild = String(Application.buildVersion || '');
+      platform = String(Application.platformName || '');
+    } catch {}
+    const value = { appVersion, appBuild, platform, documentId: String(doc.sessionUuid), title: String(doc.title || doc.name || ''),
       layers, selected, revision: doc.history.position, spreadIndex,
       bounds: box(spread.getSpreadExtents({ includeSpread: true, includeChildren: false, includeBleed: false })),
       coordinateSpace: 'spread-points', dpi: doc.dpi };
