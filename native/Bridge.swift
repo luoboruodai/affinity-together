@@ -125,6 +125,10 @@ final class Bridge: ObservableObject {
     let last = ([e] + replies(e.id)).filter { $0.authorID != me }.map(\.id).max() ?? 0
     return last > (seen[e.id] ?? 0)
   }
+  func markThreadRead(_ id: Int) {
+    let last = ([id] + replies(id).map(\.id)).max() ?? id
+    if (seen[id] ?? 0) < last { seen[id] = last }
+  }
   func openThread(_ id: Int) {
     guard let entry = entries.first(where: { $0.id == id }) else { return }
     thread = id
@@ -133,14 +137,20 @@ final class Bridge: ObservableObject {
     noteRead()
   }
   func noteRead() {
-    guard let id = thread, discussionIsVisible() else { return }
-    if replyInbox.hasUnread(root: id) { replyInbox.read(root: id) }
-    let last = replies(id).last?.id ?? id
-    if seen[id] != last { seen[id] = last }
+    guard discussionIsVisible() else { return }
+    if let id = thread {
+      if replyInbox.hasUnread(root: id) { replyInbox.read(root: id) }
+      let last = ([id] + replies(id).map(\.id)).max() ?? id
+      if (seen[id] ?? 0) < last { seen[id] = last }
+    } else if tab == .chat {
+      // Root chat list is on screen: visible conversations are already read.
+      for entry in entries where entry.kind == "chat" { markThreadRead(entry.id) }
+    }
   }
   func choose(_ value: RoomTab) {
     thread = nil
     tab = value
+    noteRead()
   }
   var canPost: Bool {
     guard !leaving && !roomClosed else { return false }

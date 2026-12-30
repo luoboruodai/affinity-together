@@ -16,7 +16,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     tuner?.makeKeyAndOrderFront(nil)
   }
   #endif
-  var follow = true, userHidden = false
+  var follow = true, userHidden = false, hideOnOtherApp = false
   var anchor: CGRect?, alignmentTimer: Timer?
   func applicationDidFinishLaunching(_ n: Notification) {
     NSApp.setActivationPolicy(.accessory)
@@ -64,6 +64,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let pin = menu.addItem(
       withTitle: "贴靠 Affinity 窗口", action: #selector(toggleFollow(_:)), keyEquivalent: "")
     pin.state = .on
+    let hideOther = menu.addItem(
+      withTitle: "仅随 Affinity 显示（切走时收起）", action: #selector(toggleHideOnOtherApp(_:)),
+      keyEquivalent: "")
+    hideOther.state = .off
     #if TOGETHER_TUNING
     menu.addItem(withTitle: "动效调试", action: #selector(tuneMotion), keyEquivalent: "")
     #endif
@@ -81,8 +85,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
           self.window.orderFrontRegardless()
           self.bridge.noteRead()
         }
-      } else if app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+      } else if self.hideOnOtherApp,
+        app.processIdentifier != ProcessInfo.processInfo.processIdentifier
+      {
         self.window.orderOut(nil)
+      } else if !self.userHidden && !self.window.isMiniaturized {
+        // Keep the collaboration panel visible above other companion tools/plugins.
+        self.window.orderFrontRegardless()
       }
     }
     show()
@@ -106,6 +115,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     bridge.noteRead()
   }
   func windowWillClose(_ notification: Notification) { userHidden = true }
+  @objc func toggleHideOnOtherApp(_ item: NSMenuItem) {
+    hideOnOtherApp.toggle()
+    item.state = hideOnOtherApp ? .on : .off
+    if !hideOnOtherApp && !userHidden { window.orderFrontRegardless() }
+  }
   @objc func toggleFollow(_ item: NSMenuItem) {
     follow.toggle()
     item.state = follow ? .on : .off

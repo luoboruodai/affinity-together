@@ -132,6 +132,7 @@ struct PanelView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @FocusState private var editingInvite: Bool
   @FocusState private var composing: Bool
+  @State private var showEmojiPicker = false
   @Environment(\.accessibilityReduceMotion) private var reduceNavigationMotion
   @Namespace private var discussionNamespace
   @State private var discussionSourceID: Int?
@@ -400,7 +401,7 @@ struct PanelView: View {
         }
       },
       actions: { e in
-        if root != nil { reactionMenu(e.id) }
+        reactionMenu(e.id)
       }, footer: { e in
         let reactions = model.effectiveReactions(for: e)
         if root != nil && !reactions.isEmpty {
@@ -409,7 +410,7 @@ struct PanelView: View {
           Button { openDiscussion(e.id) } label: { summary(e) }
             .buttonStyle(.plain).accessibilityLabel("查看发言回复与回应")
         }
-      }, open: root == nil ? { openDiscussion($0.id) } : nil,
+      }, open: root == nil ? { model.markThreadRead($0.id) } : nil,
       sharedNamespace: reduceNavigationMotion ? nil : discussionNamespace,
       sharedRootID: reduceNavigationMotion ? nil : discussionSourceID,
       focusReturnID: root == nil ? chatReturnFocusID : nil,
@@ -575,7 +576,19 @@ struct PanelView: View {
       HStack(alignment: .center, spacing: 4) {
         TextField(placeholder, text: draft).textFieldStyle(.plain).focused($composing)
           .onSubmit { model.post() }.accessibilityLabel(placeholder)
-        if !replying && model.tab == .chat { reactionMenu(nil) }
+        Button { showEmojiPicker.toggle() } label: {
+          Image(systemName: "face.smiling").foregroundStyle(quiet).frame(width: 24, height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $showEmojiPicker) {
+          EmojiPickerView { emoji in
+            model.drafts[key] = (model.drafts[key] ?? "") + emoji
+            showEmojiPicker = false
+            composing = true
+          }
+        }
+        .accessibilityLabel("插入表情")
+        .help("插入表情")
         Button {
           model.post()
         } label: {

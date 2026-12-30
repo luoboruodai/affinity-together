@@ -77,9 +77,19 @@ lines.on("line", (line) => {
         ...(typeof msg.requestId === "string" ? { requestId: msg.requestId } : {}) });
     });
 });
+// Keep stray async errors from killing the helper process (which looked like a crash).
+process.on("unhandledRejection", (reason) => {
+  send({ type: "error", code: "ASYNC_RECOVERED", message: String(reason?.message || reason || "后台任务异常，已继续运行") });
+});
+process.on("uncaughtException", (error) => {
+  send({ type: "error", code: "RUNTIME_RECOVERED", message: String(error?.message || error || "运行异常，已继续运行") });
+});
 lines.on("close", async () => {
-  await queue;
-  await session?.close({ silent: true });
-  process.exit(0);
+  try {
+    await queue;
+    await session?.close({ silent: true });
+  } catch {} finally {
+    process.exit(0);
+  }
 });
 send({ type: "ready", relayURL: process.env.TOGETHER_RELAY_URL || "" });

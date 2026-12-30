@@ -378,10 +378,17 @@ func (p *panel) action(id int) {
 	case listID:
 		i := int(int32(send(p.controls[listID], 0x188, 0, 0)))
 		if i >= 0 && i < len(p.display) && p.thread == 0 && p.tab != "activity" {
-			p.openThread(num(p.display[i], "id"))
+			id := num(p.display[i], "id")
+			if p.tab == "chat" {
+				// Clicking a chat message marks it read without jumping into a sub-thread.
+				p.markThreadRead(id)
+				invalidate(p.controls[listID])
+			} else {
+				p.openThread(id)
+			}
 		}
 	case reactionID:
-		p.emojiMenu()
+		p.insertEmojiMenu()
 	case retryID:
 		if p.errors[p.key()] != "" {
 			p.post()
@@ -781,7 +788,7 @@ func (p *panel) refresh() {
 		p.text(alignID, aligned)
 		active := !p.closed && !p.leaving
 		enabled(p.controls[sendID], active && p.pending == nil && strings.TrimSpace(getText(p.controls[draftID])) != "" && (p.tab != "comments" || p.thread > 0 || len(p.selected) > 0 || p.point != nil))
-		enabled(p.controls[reactionID], active && len(p.reactions) == 0)
+		enabled(p.controls[reactionID], active)
 		enabled(p.controls[leaveID], !p.leaving)
 		if p.tab != "comments" || p.thread > 0 {
 			show(p.controls[statusID], p.waitText() != "")
@@ -916,10 +923,11 @@ func (p *panel) render(force bool) {
 			show(p.controls[statusID], p.waitText() != "")
 		}
 		move(p.controls[retryID], w-gap-dpi(56), composerTop+dpi(4), dpi(56), dpi(24))
+		show(p.controls[reactionID], p.tab != "activity")
 		if p.tab != "activity" {
 			y := h - dpi(38)
 			button := dpi(52)
-			if p.tab == "chat" && p.thread == 0 {
+			if p.tab == "chat" || p.thread > 0 || p.tab == "comments" {
 				extra := dpi(28)
 				loc(draftID, gap, y+dpi(3), full-button-extra-dpi(12), dpi(22))
 				loc(reactionID, w-gap-button-extra-dpi(6), y, extra, dpi(28))

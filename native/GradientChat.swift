@@ -404,7 +404,7 @@ private struct GradientChatRow<Metadata: View, Actions: View, Footer: View>: Vie
           if mine { Spacer(minLength: 0) }
           if let open {
             Button(action: open) { metadata }.buttonStyle(.plain)
-              .accessibilityLabel("打开\(entry.name)的发言回复")
+              .accessibilityLabel("标记发言已读")
           } else { metadata }
           if !mine { Spacer(minLength: 0) }
           actions
@@ -454,7 +454,7 @@ private struct GradientOpenMessage: ViewModifier {
   @ViewBuilder func body(content: Content) -> some View {
     if let open {
       Button(action: open) { content.contentShape(Rectangle()) }
-        .buttonStyle(.plain).accessibilityLabel("打开回复")
+        .buttonStyle(.plain).accessibilityLabel("标记已读")
     } else { content }
   }
 }

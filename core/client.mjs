@@ -272,12 +272,18 @@ export class Session {
         });
         this.accept(r);
         this.status = "";
+        this.presenceFailures = 0;
       } catch (e) {
-        this.status = e.message;
+        this.presenceFailures = (this.presenceFailures || 0) + 1;
         if (e.code === "ROOM_CLOSED") {
           this.roomClosed = true;
           this.paused = e.message;
+          this.status = e.message;
           clearTimeout(this.hostTimer);
+        } else if (e.transient && this.presenceFailures < 3) {
+          // Tolerate brief network/proxy hiccups without flashing a warning banner.
+        } else {
+          this.status = e.message;
         }
       }
       this.publish();
@@ -289,10 +295,17 @@ export class Session {
     this.hostTimer = setTimeout(async () => {
       try {
         await this.step();
+        this.hostFailures = 0;
       } catch (e) {
-        this.paused = e.message;
-        this.cursor = null;
-        this.selection = [];
+        if (this.ended) return;
+        this.hostFailures = (this.hostFailures || 0) + 1;
+        if ((e.transient || e.code === "CANCELLED") && this.hostFailures < 5) {
+          // Transient network timeout: retry next tick instead of permanently pausing sync.
+        } else {
+          this.paused = e.message;
+          this.cursor = null;
+          this.selection = [];
+        }
       }
       this.publish();
       this.scheduleHost();

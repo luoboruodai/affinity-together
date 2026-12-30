@@ -517,8 +517,11 @@ func discussionListProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			ui.emojiMenuFor(num(e, "id"), h)
 			return result
 		}
-		if ui.thread == 0 && ui.tab != "activity" {
+		if ui.thread == 0 && ui.tab == "comments" {
 			ui.openThread(num(e, "id"))
+		} else if ui.thread == 0 && ui.tab == "chat" {
+			ui.markThreadRead(num(e, "id"))
+			invalidate(h)
 		}
 	}
 	return result

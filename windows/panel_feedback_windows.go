@@ -89,12 +89,34 @@ type discussionViewport struct {
 	bottom bool
 }
 
-func (p *panel) noteRead() {
-	if p.thread == 0 {
-		return
+func (p *panel) markThreadRead(id int) {
+	latest := id
+	for _, e := range p.entries {
+		if num(e, "rootId") == id || num(e, "id") == id {
+			latest = max(latest, num(e, "id"))
+		}
 	}
+	if p.seen == nil {
+		p.seen = map[int]int{}
+	}
+	if p.seen[id] < latest {
+		p.seen[id] = latest
+	}
+}
+
+func (p *panel) noteRead() {
 	visible, _, _ := ui32.NewProc("IsWindowVisible").Call(p.h)
 	if visible == 0 {
+		return
+	}
+	if p.thread == 0 {
+		if p.tab == "chat" {
+			for _, e := range p.entries {
+				if str(e, "kind") == "chat" {
+					p.markThreadRead(num(e, "id"))
+				}
+			}
+		}
 		return
 	}
 	p.inbox.read(p.thread)

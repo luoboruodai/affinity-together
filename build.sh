@@ -35,6 +35,8 @@ cp "examples/会合.svg" "$resources/会合.svg"
 mkdir -p "$resources/budoux"
 cp native/budoux/{zh-hans.json,zh-hant.json,LICENSE,NOTICE} "$resources/budoux/"
 cp core/*.mjs "$resources/core/"
+cp core/*.json "$resources/core/"
+cp native/uispace-LICENSE.txt "$resources/uispace-LICENSE.txt"
 cp -R host/. "$resources/host/"
 if [ -n "${TOGETHER_NODE_DIST:-}" ]; then
   test -x "$TOGETHER_NODE_DIST/bin/node"

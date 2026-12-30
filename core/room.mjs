@@ -160,8 +160,9 @@ export async function call(origin, data, key, { signal, timeout = 4500 } = {}) {
   } catch (error) {
     if (signal?.aborted) throw signal.reason;
     if (error.roomError) throw error;
-    throw Error(origin.startsWith("https:")
+    throw Object.assign(Error(origin.startsWith("https:")
       ? "连接不到 HTTPS 房间服务。请检查网络，并确认房间仍开启"
-      : "连接不到房主。请确认房间仍开启，且两端在同一网络或 VPN");
+      : "连接不到房主。请确认房间仍开启，且两端在同一网络或 VPN"),
+      { code: "NETWORK_UNREACHABLE", transient: true });
   }
 }
