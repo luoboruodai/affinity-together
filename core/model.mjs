@@ -46,21 +46,21 @@ export function compatible(a, b) {
     a.layers.length === b.layers.length &&
     a.layers.every((row, i) => {
       const other = b.layers[i];
-      return [
-        "parent",
-        "kind",
-        "group",
-        "locked",
-        "movable",
-        ...(row.group ? [] : ["width", "height"]),
-      ].every((k) => row[k] === other[k]);
+      // width/height are NOT synced fields and legitimately differ across machines
+      // with different installed fonts (text metrics). Do not halt sync on them.
+      return ["parent", "kind", "group", "locked", "movable"].every(
+        (k) => row[k] === other[k],
+      );
     })
   );
 }
 export function diff(old, next) {
   if (!compatible(old, next))
-    throw Error(
-      "图层结构、锁定状态或尺寸已改变。图层同步已暂停，请对齐文档后重新建房",
+    throw Object.assign(
+      Error(
+        "图层结构或锁定状态已改变，图层同步已暂停（聊天发言不受影响）。可点击「检查并恢复」重新对齐",
+      ),
+      { code: "STRUCTURE_MISMATCH" },
     );
   // SDK layer IDs are session-local. A recognizable row changing sibling slots is a reorder.
   const fingerprints = old.layers.map((row) => JSON.stringify(row));

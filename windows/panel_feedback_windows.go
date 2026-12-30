@@ -216,9 +216,13 @@ func (p *panel) layoutFeedback() {
 		if p.status != "" && !p.closed {
 			ih = dpi(124)
 		}
-		ix, iy := r.R-gap-iw, dpi(84)
+		// Place the notice below the tab bar (contentTop) so it never covers 评论/发言/动态 tabs.
+		ix, iy := r.R-gap-iw, contentTop+dpi(2)
 		if iy+ih > safeBottom {
 			ih = max(dpi(72), safeBottom-iy)
+		}
+		if iy < contentTop+dpi(2) {
+			iy = contentTop + dpi(2)
 		}
 		p.text(infoTextID, issueText)
 		move(p.controls[infoSurfaceID], ix, iy, iw, ih)
@@ -228,10 +232,13 @@ func (p *panel) layoutFeedback() {
 			move(p.controls[infoActionID], ix+dpi(12), iy+ih-dpi(38), dpi(104), dpi(28))
 			enabled(p.controls[infoActionID], !p.recovering)
 		}
-		for _, id := range []int{infoSurfaceID, infoTextID, infoCloseID, infoActionID} {
-			if id != infoActionID || (p.status != "" && !p.closed) {
-				ui32.NewProc("SetWindowPos").Call(p.controls[id], 0, 0, 0, 0, 0, 0x13)
-			}
+		// Keep STATICs at their z-order (no HWND_TOP shuffle) and raise buttons above the card.
+		ui32.NewProc("SetWindowPos").Call(p.controls[infoSurfaceID], 0, 0, 0, 0, 0, 0x14)
+		ui32.NewProc("SetWindowPos").Call(p.controls[infoTextID], 0, 0, 0, 0, 0, 0x14)
+		ui32.NewProc("SetWindowPos").Call(p.controls[infoCloseID], 0, 0, 0, 0, 0, 0x13)
+		invalidate(p.controls[infoCloseID])
+		if p.status != "" && !p.closed {
+			ui32.NewProc("SetWindowPos").Call(p.controls[infoActionID], 0, 0, 0, 0, 0, 0x13)
 		}
 	}
 	toastVisible := p.notice == "已复制房间令牌" && time.Now().Before(p.noticeUntil)

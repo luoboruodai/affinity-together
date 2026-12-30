@@ -50,7 +50,7 @@ function validate(request) {
 /** Node >=22. Connects lazily to Affinity's trusted loopback MCP; starts no server. */
 export function createHost({ url, requestTimeout = 15000 } = {}) {
   const client = new AffinityMCP({ url, requestTimeout });
-  let stopped = false, queue = Promise.resolve(), binding = null, preambleRead = false;
+  let stopped = false, queue = Promise.resolve(), binding = null, preambleRead = false, fontCache = null;
   function enqueue(task) {
     const next = queue.then(() => {
       if (stopped) throw error('HOST_CLOSED', 'Host adapter is closed');
@@ -130,6 +130,15 @@ export function createHost({ url, requestTimeout = 15000 } = {}) {
   return {
     documentDirectory() {
       return enqueue(async () => { await connect(); return execute({action:'directory'}); });
+    },
+    listFonts({ refresh = false } = {}) {
+      return enqueue(async () => {
+        if (fontCache && !refresh) return [...fontCache];
+        await connect();
+        const list = await execute({ action: 'listFonts' });
+        fontCache = Array.isArray(list) ? list.filter(n => typeof n === 'string') : [];
+        return [...fontCache];
+      });
     },
     exportDocument(path, documentId) {
       return enqueue(async () => {

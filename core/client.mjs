@@ -1,4 +1,4 @@
-import { boardOf, diff, signature } from "./model.mjs";
+import { boardOf, compatible, diff, signature } from "./model.mjs";
 import { call, decodeInvite, serve, relayURL } from "./room.mjs";
 
 import { isRoomCode } from "./document-protocol.mjs";
@@ -165,7 +165,7 @@ export class Session {
   request(data) {
     return call(
       this.endpoint.origin,
-      { ...data, rev: this.rev, feedSeq: this.feedSeq },
+      { ...data, rev: data.rev ?? this.rev, feedSeq: data.feedSeq ?? this.feedSeq },
       this.key,
       { signal: this.abort.signal },
     );
@@ -385,7 +385,29 @@ export class Session {
     this.progress("resume", "checkingDocument", "正在检查房间连接、原文档与图层状态…");
     try {
       this.accept(await this.request({ op: "sync" }));
-      await this.step();
+      try {
+        await this.step();
+      } catch (stepError) {
+        if (stepError.code !== "STRUCTURE_MISMATCH") throw stepError;
+        // True structural drift cannot be merged incrementally. Re-anchor mirrors
+        // to the current server board and current local document WITHOUT writing
+        // any stale ops into Affinity (index positions may have shifted).
+        const full = await this.request({ op: "sync", rev: -1 });
+        const fresh = await this.waiting(this.host.snapshot({ preview: false }));
+        if (fresh.documentId !== this.doc || (fresh.spreadIndex ?? 0) !== this.spread)
+          throw Error("活动文档或跨页已切换。请回到原文档后恢复");
+        const freshLocal = boardOf(fresh);
+        if (!full.board || !compatible(freshLocal, full.board))
+          throw Object.assign(
+            Error("两端图层结构仍不一致，请确认打开同一文档后重试。聊天发言不受影响"),
+            { code: "STRUCTURE_MISMATCH" },
+          );
+        this.accept({ ...full, board: undefined });
+        this.remote = structuredClone(full.board);
+        this.rev = full.rev;
+        this.local = freshLocal;
+        this.record(fresh);
+      }
       this.checkActive();
       this.paused = "";
       this.status = "";

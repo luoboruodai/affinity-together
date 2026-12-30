@@ -53,6 +53,12 @@ function run(request) {
   }
   function clean(c) { const { nodes, doc, ...value } = c; return value; }
   try {
+    if (request.action === 'listFonts') {
+      const { FontFamily } = require('/fonts.js');
+      const names = FontFamily.all.map(f => String(f.name || '')).filter(Boolean);
+      console.log(marker + JSON.stringify({ok:true, value:[...new Set(names)].sort()}));
+      return;
+    }
     if (request.action === 'directory') {
       const { Application } = require('/application.js');
       console.log(marker + JSON.stringify({ok:true, value:Application.userDesktopPath}));
