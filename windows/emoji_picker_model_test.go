@@ -116,8 +116,11 @@ func TestFilterEmojiCategorySearchChineseAndEmoji(t *testing.T) {
 		t.Fatal("Chinese category label 表情 should match smileys")
 	}
 	empty := filterEmoji(cats, 0, "zzzz-no-such-emoji-zzzz")
-	if len(empty) != 0 || !strings.Contains(emojiPreviewText(empty, 0), "无匹配") {
+	if len(empty) != 0 {
 		t.Fatalf("expected empty search state: %#v", empty)
+	}
+	if hint, show := emojiPickerPreviewHint("insert", empty, 0); show || hint != "" {
+		t.Fatalf("empty results must hide preview completely: %q %v", hint, show)
 	}
 }
 
@@ -132,14 +135,19 @@ func TestEmojiCategoryLabelsAndPreview(t *testing.T) {
 		t.Fatal("unknown category should fall back to English label")
 	}
 	items := []emojiEntry{{Emoji: "😀", Name: "grinning"}, {Emoji: "🎉"}}
-	if got := emojiPreviewText(items, 0); got != "😀  grinning" {
-		t.Fatalf("preview with name: %q", got)
+	if got, show := emojiPickerPreviewHint("insert", items, 0); !show || got != "插入此表情" || strings.Contains(got, "grinning") {
+		t.Fatalf("insert preview must be Chinese action without English key: %q %v", got, show)
 	}
-	if got := emojiPreviewText(items, 1); got != "🎉" {
-		t.Fatalf("preview without name: %q", got)
+	if got, show := emojiPickerPreviewHint("react", items, 1); !show || got != "回应此表情" {
+		t.Fatalf("react preview action wrong: %q %v", got, show)
 	}
-	if !strings.Contains(emojiPreviewText(items, 9), "方向键") {
-		t.Fatalf("preview out-of-range hint: %q", emojiPreviewText(items, 9))
+	for _, mode := range []string{"insert", "react"} {
+		if hint, show := emojiPickerPreviewHint(mode, items, 9); show || hint != "" {
+			t.Fatalf("out-of-range selection must hide preview (%s): %q %v", mode, hint, show)
+		}
+		if hint, show := emojiPickerPreviewHint(mode, items, -1); show || hint != "" {
+			t.Fatalf("negative selection must hide preview (%s): %q %v", mode, hint, show)
+		}
 	}
 }
 

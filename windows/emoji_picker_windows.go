@@ -5,10 +5,8 @@ import (
 	"unsafe"
 )
 
-// Native uispace-style emoji picker popup for Windows.
-// Custom-drawn category grid, tabs, highlight and preview + real search EDIT.
-// GDI lifecycle: only deletes pens/fonts/bitmaps/DCs it creates itself; shared
-// cached brushes from brush() and GetStockObject handles are never destroyed.
+// Native uispace-style emoji picker popup (insert/react modes, search and category grid).
+// GDI lifecycle: shared brushes from brush() and stock objects are never destroyed.
 
 const (
 	emojiPickerCols        = 8
@@ -63,6 +61,8 @@ type emojiPickerWindow struct {
 	search          uintptr
 	origEdit        uintptr
 	owner           *panel
+	mode            string
+	targetID        int
 	cats            []emojiCategory
 	catIndex        int
 	query           string
@@ -91,29 +91,34 @@ func makePickerFont(heightPx, weight int32, family string) uintptr {
 	return f
 }
 
-func emojiPickerWindowSize() (int32, int32) { return dpi(336), dpi(384) }
+func emojiPickerWindowSize() (int32, int32) { return dpi(336), dpi(412) }
 
 func (ep *emojiPickerWindow) searchBoxRect() uiRect {
 	w, _ := emojiPickerWindowSize()
 	return uiRect{dpi(12), dpi(12), w - dpi(12), dpi(44)}
 }
 
+func (ep *emojiPickerWindow) quickBarRect() uiRect {
+	w, _ := emojiPickerWindowSize()
+	return uiRect{dpi(12), dpi(50), w - dpi(12), dpi(82)}
+}
+
 func (ep *emojiPickerWindow) gridRect() uiRect {
 	w, _ := emojiPickerWindowSize()
 	totalW := int32(emojiPickerCols) * dpi(38)
 	left := (w - totalW) / 2
-	top := dpi(54)
+	top := dpi(88)
 	return uiRect{left, top, left + totalW, top + int32(emojiPickerVisibleRows)*dpi(38)}
 }
 
 func (ep *emojiPickerWindow) previewRect() uiRect {
 	w, _ := emojiPickerWindowSize()
-	return uiRect{dpi(12), dpi(290), w - dpi(12), dpi(328)}
+	return uiRect{dpi(12), dpi(322), w - dpi(12), dpi(358)}
 }
 
 func (ep *emojiPickerWindow) tabBarRect() uiRect {
 	w, _ := emojiPickerWindowSize()
-	return uiRect{dpi(12), dpi(334), w - dpi(12), dpi(370)}
+	return uiRect{dpi(12), dpi(364), w - dpi(12), dpi(400)}
 }
 
 func toEmojiRect(r uiRect) emojiRect { return emojiRect{r.L, r.T, r.R, r.B} }
@@ -121,9 +126,6 @@ func toEmojiRect(r uiRect) emojiRect { return emojiRect{r.L, r.T, r.R, r.B} }
 func (ep *emojiPickerWindow) refilter() {
 	ep.items = filterEmoji(ep.cats, ep.catIndex, ep.query)
 	ep.selected = 0
-	if len(ep.items) > 0 {
-		ep.selected = 0
-	}
 	ep.scroll = 0
 	invalidate(ep.hwnd)
 }
@@ -179,12 +181,24 @@ func (ep *emojiPickerWindow) choose() {
 	if ep.closed || ep.selected < 0 || ep.selected >= len(ep.items) {
 		return
 	}
-	text := ep.items[ep.selected].Emoji
+	ep.pickText(ep.items[ep.selected].Emoji)
+}
+
+func (ep *emojiPickerWindow) pickText(text string) {
+	route := routeEmojiPick(ep.mode, text, ep.targetID)
+	if route.Action == "" {
+		return
+	}
 	owner := ep.owner
 	ep.close(false)
-	if owner != nil {
-		owner.insertIntoDraft(text)
+	if owner == nil {
+		return
 	}
+	if route.Action == "reaction" {
+		owner.sendReaction(route.Emoji, route.Target)
+		return
+	}
+	owner.insertIntoDraft(route.Emoji)
 }
 
 func (ep *emojiPickerWindow) close(restoreFocus bool) {
@@ -198,15 +212,18 @@ func (ep *emojiPickerWindow) close(restoreFocus bool) {
 		ui32.NewProc("DestroyWindow").Call(hwnd)
 	}
 	if restoreFocus && owner != nil && !owner.closed {
-		edit := owner.controls[draftID]
-		if edit != 0 {
-			ui32.NewProc("SetFocus").Call(edit)
+		focusTarget := owner.controls[draftID]
+		if normalizeEmojiPickerMode(ep.mode) == "react" {
+			focusTarget = owner.controls[listID]
+		}
+		if focusTarget != 0 {
+			ui32.NewProc("SetFocus").Call(focusTarget)
 		}
 	}
 }
 
 func (ep *emojiPickerWindow) cleanup() {
-	// Fallback only: child EDIT's own WM_NCDESTROY already self-restored synchronously.
+	// Fallback if child WM_NCDESTROY did not already restore the subclass.
 	if ep.search != 0 && ep.origEdit != 0 {
 		if v, _, _ := ui32.NewProc("IsWindow").Call(ep.search); v != 0 {
 			procSetWindowLongPtrW.Call(ep.search, signed(gwlpWndProc), ep.origEdit)
@@ -245,7 +262,6 @@ func (ep *emojiPickerWindow) paint() {
 	full := uiRect{0, 0, w, h}
 	roundedBorder(memDC, full, cCanvas, cHairline, dpi(12), dpi(1))
 
-	// Search field frame (real child EDIT sits inside).
 	focus, _, _ := ui32.NewProc("GetFocus").Call()
 	edge := cHairline
 	if focus == ep.search {
@@ -253,12 +269,37 @@ func (ep *emojiPickerWindow) paint() {
 	}
 	roundedBorder(memDC, ep.searchBoxRect(), cSurface, edge, dpi(10), dpi(1))
 
-	// Category grid.
+	quick := ep.quickBarRect()
+	if emojiQuickBarVisible(ep.mode) {
+		quickEmojis := quickReactionEmojis()
+		qStep := (quick.R - quick.L) / int32(len(quickEmojis))
+		for i, symbol := range quickEmojis {
+			cell := uiRect{quick.L + int32(i)*qStep + dpi(3), quick.T + dpi(2), quick.L + int32(i+1)*qStep - dpi(3), quick.B - dpi(2)}
+			rounded(memDC, cell, cRaised, (cell.B-cell.T)/2)
+			label(memDC, symbol, &cell, ep.emojiFont, cInk, 0x25)
+		}
+	} else if hint := emojiModeBannerText(ep.mode); hint != "" {
+		label(memDC, hint, &quick, smallFont, cSecondary, 0x24)
+	}
+
 	grid := ep.gridRect()
 	cellW, cellH := dpi(38), dpi(38)
 	if len(ep.items) == 0 {
-		r := grid
-		label(memDC, "没有匹配的表情", &r, smallFont, cSecondary, 0x25)
+		badge := emojiSearchBadgeRect(toEmojiRect(grid), dpi)
+		badgeR := uiRect{badge.L, badge.T, badge.R, badge.B}
+		drawCircle(memDC, badgeR.L, badgeR.T, badgeR.R-badgeR.L, cRaised, 0, 0)
+		iconR := uiRect{badgeR.L + dpi(10), badgeR.T + dpi(10), badgeR.R - dpi(10), badgeR.B - dpi(10)}
+		drawKubaiOr(memDC, "search", "muted", iconR, func() {
+			drawScopeIcon(memDC, (iconR.L+iconR.R)/2, (iconR.T+iconR.B)/2, cMuted)
+		})
+		title := uiRect{grid.L + dpi(8), grid.T + dpi(86), grid.R - dpi(8), grid.T + dpi(114)}
+		label(memDC, emptySearchTitle(ep.query), &title, smallBoldFont, cInk, 0x25)
+		if ep.query != "" {
+			clearR := emojiClearSearchRect(toEmojiRect(grid), dpi)
+			cr := uiRect{clearR.L, clearR.T, clearR.R, clearR.B}
+			roundedBorder(memDC, cr, cSurface, cHairline, (cr.B-cr.T)/2, dpi(1))
+			label(memDC, "清空搜索", &cr, smallFont, cAccentText, 0x25)
+		}
 	} else {
 		for row := int32(0); row < emojiPickerVisibleRows; row++ {
 			for col := int32(0); col < emojiPickerCols; col++ {
@@ -278,22 +319,14 @@ func (ep *emojiPickerWindow) paint() {
 			}
 		}
 	}
-	// Preview strip.
-	pv := ep.previewRect()
-	fill(memDC, uiRect{pv.L, pv.T - dpi(5), pv.R, pv.T - dpi(4)}, cHairline)
-	if ep.selected >= 0 && ep.selected < len(ep.items) {
+	if hint, show := emojiPickerPreviewHint(ep.mode, ep.items, ep.selected); show {
+		pv := ep.previewRect()
+		fill(memDC, uiRect{pv.L, pv.T - dpi(5), pv.R, pv.T - dpi(4)}, cHairline)
 		item := ep.items[ep.selected]
 		emojiR := uiRect{pv.L + dpi(2), pv.T, pv.L + dpi(38), pv.B}
 		label(memDC, item.Emoji, &emojiR, ep.emojiFont, ink, 0x25)
 		nameR := uiRect{pv.L + dpi(42), pv.T, pv.R, pv.B}
-		name := item.Name
-		if name == "" {
-			name = item.CatLabel
-		}
-		label(memDC, name, &nameR, smallFont, ink, 0x24)
-	} else {
-		r := pv
-		label(memDC, emojiPreviewText(ep.items, ep.selected), &r, smallFont, cSecondary, 0x24)
+		label(memDC, hint, &nameR, smallFont, cInk, 0x24)
 	}
 
 	// Bottom category tabs.
@@ -362,7 +395,11 @@ func isEmojiPickerWindow(hwnd uintptr) bool {
 	return root != 0 && root == ep.hwnd
 }
 
-var lastEmojiDeactivateTick int64
+var (
+	lastEmojiDeactivateTick   int64
+	lastEmojiDeactivateMode   string
+	lastEmojiDeactivateTarget int
+)
 
 func pickerTickNow() int64 {
 	v, _, _ := kernel.NewProc("GetTickCount64").Call()
@@ -372,8 +409,7 @@ func pickerTickNow() int64 {
 func emojiSearchEditProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	ep := activeEmojiPicker
 	if ep != nil && ep.search == h {
-		// P1-7: WM_NCDESTROY must run even when ep.closed is already true so the
-		// subclass procedure is restored before the EDIT handle is destroyed.
+		// WM_NCDESTROY must restore the subclass even when ep.closed is already true.
 		if msg == wmNcDestroy {
 			orig := ep.origEdit
 			ep.origEdit = 0
@@ -439,19 +475,38 @@ func emojiPickerWndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			return 0
 		}
 	case wmKeyDown:
-		if ep.handleKey(int(w)) {
-			return 0
+		if !imeComposing(h) {
+			if ep.handleKey(int(w)) {
+				return 0
+			}
 		}
 	case wmLButtonDown:
 		x, y := int32(l&0xffff), int32(l>>16&0xffff)
-		// Adjust signed 16-bit coords.
 		if x > 32767 {
 			x -= 65536
 		}
 		if y > 32767 {
 			y -= 65536
 		}
+		quickIdx := emojiQuickAtMode(ep.mode, x, y, toEmojiRect(ep.quickBarRect()), len(quickReactionEmojis()))
+		if quickIdx >= 0 {
+			ep.pickText(quickReactionEmojis()[quickIdx])
+			return 0
+		}
 		g := ep.gridRect()
+		if len(ep.items) == 0 {
+			if ep.query != "" {
+				cr := emojiClearSearchRect(toEmojiRect(g), dpi)
+				if emojiRectContains(x, y, cr) {
+					ep.query = ""
+					setText(ep.search, "")
+					ep.refilter()
+					ui32.NewProc("SetFocus").Call(ep.search)
+					return 0
+				}
+			}
+			return 0
+		}
 		idx := emojiCellAt(x, y, toEmojiRect(g), emojiPickerCols, dpi(38), dpi(38), ep.scroll*emojiPickerCols, len(ep.items))
 		if idx >= 0 {
 			ep.selected = idx
@@ -504,6 +559,8 @@ func emojiPickerWndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	case wmClose:
 		if ep.deactivateClose {
 			lastEmojiDeactivateTick = pickerTickNow()
+			lastEmojiDeactivateMode = normalizeEmojiPickerMode(ep.mode)
+			lastEmojiDeactivateTarget = ep.targetID
 			ep.deactivateClose = false
 		}
 		ep.close(false)
@@ -517,20 +574,37 @@ func emojiPickerWndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	return v
 }
 
-// openEmojiPicker toggles the native emoji picker anchored near reactionID.
 func (p *panel) openEmojiPicker() {
+	trigger := p.controls[reactionID]
+	var box uiRect
+	if trigger != 0 {
+		ui32.NewProc("GetWindowRect").Call(trigger, addr(&box))
+	}
+	p.openEmojiPickerFor("insert", 0, box)
+}
+
+func (p *panel) openEmojiPickerReact(targetID int, anchor uiRect) {
+	p.openEmojiPickerFor("react", targetID, anchor)
+}
+
+func (p *panel) openEmojiPickerFor(mode string, targetID int, box uiRect) {
 	if p.closed || p.leaving {
 		return
 	}
-	if activeEmojiPicker != nil && !activeEmojiPicker.closed {
-		// Explicit toggle close is not a deactivate dismissal — clear suppression.
-		lastEmojiDeactivateTick = 0
-		activeEmojiPicker.close(false)
+	mode = normalizeEmojiPickerMode(mode)
+	if mode == "react" && targetID <= 0 {
 		return
 	}
-	// P2-10: clicking the trigger button deactivates the popup first, which already
-	// closed it via WA_INACTIVE; suppress reopening within 300ms of that close.
-	if !shouldReopenAfterDeactivate(lastEmojiDeactivateTick, pickerTickNow(), true) {
+	if activeEmojiPicker != nil && !activeEmojiPicker.closed {
+		sameTarget := activeEmojiPicker.mode == mode && activeEmojiPicker.targetID == targetID
+		lastEmojiDeactivateTick = 0
+		activeEmojiPicker.close(false)
+		if sameTarget {
+			return
+		}
+	}
+	if lastEmojiDeactivateMode == mode && lastEmojiDeactivateTarget == targetID &&
+		!shouldReopenAfterDeactivate(lastEmojiDeactivateTick, pickerTickNow(), true) {
 		lastEmojiDeactivateTick = 0
 		return
 	}
@@ -539,9 +613,6 @@ func (p *panel) openEmojiPicker() {
 		cats = fallbackEmojiCatalog(insertEmojis)
 	}
 	winW, winH := emojiPickerWindowSize()
-	trigger := p.controls[reactionID]
-	var box uiRect
-	ui32.NewProc("GetWindowRect").Call(trigger, addr(&box))
 	workL, workT, workW, workH := int32(0), int32(0), int32(1920), int32(1040)
 	var work uiRect
 	if r, _, _ := ui32.NewProc("SystemParametersInfoW").Call(0x30, 0, addr(&work), 0); r != 0 {
@@ -552,6 +623,8 @@ func (p *panel) openEmojiPicker() {
 	ensureEmojiPickerClass()
 	ep := &emojiPickerWindow{
 		owner:    p,
+		mode:     mode,
+		targetID: targetID,
 		cats:     cats,
 		catIndex: 0,
 		selected: 0,
@@ -561,8 +634,12 @@ func (p *panel) openEmojiPicker() {
 	ep.uiFont = panelFont
 	ep.boldFont = smallBoldFont
 	name := ptr("AffinityTogetherEmojiPicker")
+	winTitle := "选择表情"
+	if mode == "react" {
+		winTitle = "选择回应表情"
+	}
 	hwnd, _, _ := createWnd.Call(
-		wsExToolWindow, addr(name), addr(ptr("选择表情")), wsPopup,
+		wsExToolWindow, addr(name), addr(ptr(winTitle)), wsPopup,
 		signed(x), signed(y), signed(winW), signed(winH),
 		p.h, 0, appInstance, 0,
 	)
@@ -583,6 +660,7 @@ func (p *panel) openEmojiPicker() {
 	if edit != 0 {
 		ep.search = edit
 		send(edit, 0x30, panelFont, 1)
+		send(edit, 0x1501, 1, addr(ptr(emojiSearchHint(mode)))) // EM_SETCUEBANNER
 		if emojiSearchCallback == 0 {
 			emojiSearchCallback = syscall.NewCallback(emojiSearchEditProc)
 		}

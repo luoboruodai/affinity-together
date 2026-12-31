@@ -280,3 +280,222 @@ func TestDelayedFlagSpringAndOptimisticReactions(t *testing.T) {
 		t.Fatal("optimistic reaction withdrawal did not remove single count")
 	}
 }
+
+func TestWindowsClosedRetryButtonBlockedNatively(t *testing.T) {
+	commands := make(chan map[string]any, 8)
+	done := make(chan struct{})
+	defer close(done)
+	p := panel{
+		joined: true, ready: true, closed: true, tab: "chat", status: "同步暂停", issue: "连接异常",
+		errors:          map[string]string{"chat": "消息发送失败"},
+		reactions:       map[string]map[string]any{"req-keep": {"requestId": "req-keep"}},
+		failedReactions: map[string]map[string]any{"fail-keep": {"requestId": "fail-keep"}},
+		reactionFail:    map[string]any{"requestId": "r-fail", "text": "👍", "target": float64(7)},
+		bridge:          coreBridge{commands: commands, done: done},
+	}
+	p.action(retryID)
+	if len(commands) != 0 || p.reactionFail == nil || len(p.reactions) != 1 || len(p.failedReactions) != 1 || p.recovering || p.pending != nil {
+		t.Fatalf("closed room retry button must not resend or consume failures: cmds=%d pending=%v recovering=%v", len(commands), p.pending != nil, p.recovering)
+	}
+	if statusRecoverActionAllowed(p.statusBarInput()) || p.currentStatusBar().ShowRecover {
+		t.Fatal("closed panel status must never expose ShowRecover")
+	}
+}
+
+func TestWindowsNativePickerInvalidReactEscAndNcDestroy(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	appInstance, _, _ = kernel.NewProc("GetModuleHandleW").Call(0)
+	draftEdit, _, _ := createWnd.Call(0, addr(ptr("EDIT")), addr(ptr("")), 0, signed(-10000), signed(-10000), signed(240), signed(30), 0, 0, appInstance, 0)
+	searchEdit, _, _ := createWnd.Call(0, addr(ptr("EDIT")), addr(ptr("")), 0, signed(-10000), signed(-10000), signed(240), signed(30), 0, 0, appInstance, 0)
+	if draftEdit == 0 || searchEdit == 0 {
+		t.Fatal("native EDIT controls unavailable")
+	}
+	defer ui32.NewProc("DestroyWindow").Call(draftEdit)
+	defer func() {
+		if v, _, _ := ui32.NewProc("IsWindow").Call(searchEdit); v != 0 {
+			ui32.NewProc("DestroyWindow").Call(searchEdit)
+		}
+	}()
+	setText(draftEdit, "草稿保留")
+	owner := &panel{controls: map[int]uintptr{draftID: draftEdit, listID: draftEdit}, reactions: map[string]map[string]any{}, failedReactions: map[string]map[string]any{}}
+
+	// Invalid react targets (0 and negative) must neither insert into draft nor close picker.
+	for _, badTarget := range []int{0, -5} {
+		ep := &emojiPickerWindow{owner: owner, mode: "react", targetID: badTarget}
+		ep.pickText("👍")
+		if ep.closed || getText(draftEdit) != "草稿保留" {
+			t.Fatalf("invalid react target %d touched draft or closed picker: closed=%v text=%q", badTarget, ep.closed, getText(draftEdit))
+		}
+	}
+
+	// Real subclass on search EDIT: non-IME arrows navigate, Esc closes react picker without draft write,
+	// and WM_NCDESTROY restores original WndProc before forwarding.
+	items := make([]emojiEntry, 24)
+	for i := range items {
+		items[i] = emojiEntry{Emoji: "😀", Name: "grinning"}
+	}
+	ep := &emojiPickerWindow{owner: owner, hwnd: 0, search: searchEdit, mode: "react", targetID: 42, items: items, selected: 0, emojiFont: makePickerFont(dpi(20), 400, "Segoe UI Emoji")}
+	savedActive := activeEmojiPicker
+	activeEmojiPicker = ep
+	defer func() { activeEmojiPicker = savedActive }()
+
+	if emojiSearchCallback == 0 {
+		emojiSearchCallback = syscall.NewCallback(emojiSearchEditProc)
+	}
+	orig, _, _ := procSetWindowLongPtrW.Call(searchEdit, signed(gwlpWndProc), emojiSearchCallback)
+	ep.origEdit = orig
+
+	// Fresh EDIT has no active IME composition string -> arrow right navigates selection.
+	emojiSearchEditProc(searchEdit, wmKeyDown, emojiVKRight, 0)
+	if ep.selected != 1 || ep.closed {
+		t.Fatalf("non-composing arrow should navigate grid: selected=%d closed=%v", ep.selected, ep.closed)
+	}
+	// Esc in non-composing react picker closes picker and leaves draft untouched.
+	emojiSearchEditProc(searchEdit, wmKeyDown, 27, 0)
+	if !ep.closed || getText(draftEdit) != "草稿保留" {
+		t.Fatalf("Esc did not close picker cleanly or touched draft: closed=%v text=%q", ep.closed, getText(draftEdit))
+	}
+
+	// Destroy search EDIT: WM_NCDESTROY subclass branch restores orig and zeroes fields.
+	ui32.NewProc("DestroyWindow").Call(searchEdit)
+	if ep.origEdit != 0 || ep.search != 0 {
+		t.Fatalf("WM_NCDESTROY did not clear subclass fields: orig=%x search=%x", ep.origEdit, ep.search)
+	}
+	ep.cleanup() // fallback must be idempotent and release picker font
+	if ep.emojiFont != 0 || activeEmojiPicker == ep {
+		t.Fatal("cleanup must release picker font and active singleton")
+	}
+}
+
+func TestWindowsProductionChatReactionTargetsGhostRouting(t *testing.T) {
+	// Runs on Windows CI: calls production chatReactionTargets directly (not just pure model).
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	dc, _, _ := gdi.NewProc("CreateCompatibleDC").Call(0)
+	if dc == 0 {
+		t.Fatal("memory DC unavailable")
+	}
+	defer gdi.NewProc("DeleteDC").Call(dc)
+
+	prevSmall, prevPanel, prevBold := smallFont, panelFont, smallBoldFont
+	smallFont = makeFont(11, 400)
+	panelFont = makeFont(13, 400)
+	smallBoldFont = makeFont(12, 600)
+	defer func() {
+		for _, f := range []uintptr{smallFont, panelFont, smallBoldFont} {
+			gdi.NewProc("DeleteObject").Call(f)
+		}
+		smallFont, panelFont, smallBoldFont = prevSmall, prevPanel, prevBold
+	}()
+
+	entry := map[string]any{
+		"id": float64(7), "authorId": "peer-1", "name": "林青", "body": "核对这两个位置",
+		"reactions": []any{
+			map[string]any{"emoji": "👍", "count": float64(2), "mine": false},
+			map[string]any{"emoji": "🎉", "count": float64(1), "mine": true},
+		},
+	}
+	p := panel{me: "me", tab: "chat", thread: 0, display: []map[string]any{entry}}
+	row := uiRect{0, 0, dpi(320), dpi(120)}
+	cf := p.chatRowLayout(dc, row.L, row.T, row.R-row.L, 0, entry)
+
+	targets, texts := p.chatReactionTargets(dc, entry, cf, row, 0)
+	if len(texts) != 2 || len(targets.Strip.Chips) != 2 || !targets.Strip.HasGhost || targets.HasAdd {
+		t.Fatalf("production chatReactionTargets must return 2 chips + ghost: texts=%v targets=%+v", texts, targets)
+	}
+	emojis := reactionEmojisOf(p.effectiveReactions(entry))
+	for i, want := range []string{"👍", "🎉"} {
+		rc := targets.Strip.Chips[i]
+		act, emoji := reactionHitAction(hitReactionTargets((rc.L+rc.R)/2, (rc.T+rc.B)/2, targets), emojis)
+		if act != "toggle" || emoji != want {
+			t.Fatalf("production chip %d click got %s/%s want toggle %s", i, act, emoji, want)
+		}
+	}
+	gr := targets.Strip.Ghost
+	ghit := hitReactionTargets((gr.L+gr.R)/2, (gr.T+gr.B)/2, targets)
+	if act, _ := reactionHitAction(ghit, emojis); ghit.Kind != chipHitGhost || act != "picker" {
+		t.Fatalf("production ghost click must open picker: hit=%+v act=%q", ghit, act)
+	}
+
+	// Root & detail builders also keep exact 2 real chips without ghost-as-chip.
+	f := p.commentRootLayout(dc, 0, 0, dpi(320), entry)
+	rt, _ := p.commentRootReactionTargets(dc, entry, f)
+	if len(rt.Strip.Chips) != 2 || rt.Strip.HasGhost || !rt.HasAdd {
+		t.Fatalf("comment root reaction targets wrong: %+v", rt)
+	}
+	dt, _ := p.commentDetailReactionTargets(dc, entry, row)
+	if len(dt.Strip.Chips) != 2 || dt.Strip.HasGhost || !dt.HasAdd {
+		t.Fatalf("comment detail reaction targets wrong: %+v", dt)
+	}
+}
+
+func TestWindowsChipDrawingPixelsAndGDIHandleBound(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	dc, _, _ := gdi.NewProc("CreateCompatibleDC").Call(0)
+	if dc == 0 {
+		t.Fatal("memory DC unavailable")
+	}
+	defer gdi.NewProc("DeleteDC").Call(dc)
+	header := struct {
+		Size                   uint32
+		Width, Height          int32
+		Planes, BitCount       uint16
+		Compression, SizeImage uint32
+		XPels, YPels           int32
+		Colors, Important      uint32
+	}{Size: 40, Width: 240, Height: 120, Planes: 1, BitCount: 32}
+	var bits unsafe.Pointer
+	bmp, _, _ := gdi.NewProc("CreateDIBSection").Call(dc, addr(&header), 0, addr(&bits), 0, 0)
+	if bmp == 0 || bits == nil {
+		t.Fatal("DIB unavailable")
+	}
+	old, _, _ := selectGDI.Call(dc, bmp)
+	defer func() { selectGDI.Call(dc, old); gdi.NewProc("DeleteObject").Call(bmp) }()
+
+	priorSmall := smallFont
+	if priorSmall == 0 {
+		smallFont = makeFont(11, 400)
+		defer gdi.NewProc("DeleteObject").Call(smallFont)
+	}
+	p := panel{}
+
+	entry := map[string]any{"reactions": []any{
+		map[string]any{"emoji": "👍", "count": float64(2), "mine": true},
+		map[string]any{"emoji": "🎉", "count": float64(1), "mine": false},
+	}}
+	texts := []string{"👍 2", "🎉 1"}
+	drawOnce := func() chipStripLayout {
+		fill(dc, uiRect{0, 0, 240, 120}, bg)
+		strip := chipStripBoxes([]int32{dpi(56), dpi(60), dpi(26)}, 2, dpi(8), dpi(8), dpi(180), dpi(22), dpi(4), dpi(6), false)
+		p.drawChipStrip(dc, entry, texts, strip)
+		p.drawReactionAddPill(dc, tasteRect{dpi(8), dpi(40), dpi(38), dpi(64)}, 1)
+		gdi.NewProc("GdiFlush").Call()
+		return strip
+	}
+	// Warm shared brushes and bounded icon DIB cache before counting handles.
+	drawOnce()
+
+	getRes := ui32.NewProc("GetGuiResources")
+	curProc, _, _ := kernel.NewProc("GetCurrentProcess").Call()
+	before, _, _ := getRes.Call(curProc, 0) // GR_GDI = 0
+	for i := 0; i < 80; i++ {
+		drawOnce()
+	}
+	after, _, _ := getRes.Call(curProc, 0)
+	if after > before+4 {
+		t.Fatalf("GDI handles grew across 80 draws: before=%d after=%d", before, after)
+	}
+
+	strip := drawOnce()
+	c0, c1 := strip.Chips[0], strip.Chips[1]
+	pxMine, _, _ := gdi.NewProc("GetPixel").Call(dc, uintptr((c0.L+c0.R)/2), uintptr(c0.T+2))
+	if uint32(pxMine) != cMineChip {
+		t.Fatalf("own chip fill pixel got %x want cMineChip %x", pxMine, cMineChip)
+	}
+	pxPeer, _, _ := gdi.NewProc("GetPixel").Call(dc, uintptr((c1.L+c1.R)/2), uintptr(c1.T+2))
+	if uint32(pxPeer) != cSurface {
+		t.Fatalf("peer chip fill pixel got %x want cSurface %x", pxPeer, cSurface)
+	}
+}

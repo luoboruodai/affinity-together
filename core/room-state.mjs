@@ -13,7 +13,33 @@ const colors = [
 export const base64url = bytes => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 export const roomSecret = (size = 24) => base64url(crypto.getRandomValues(new Uint8Array(size)));
 const clean = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
-const emojis = ["👍", "❤️", "🎉", "👀", "✅"];
+const BASE_REACTION_EMOJIS = ["👍", "❤️", "🎉", "👀", "✅"];
+const FALLBACK_COMMON_EMOJIS = [
+  "😀", "😃", "😂", "😊", "😍", "🤔", "😭", "😅",
+  "🙌", "👏", "🙏", "💪", "🔥", "✨", "💯", "🚀",
+  "🎊", "💡", "🎨", "👌", "🤝", "💕", "😎", "🥳",
+  "😢", "😱", "🤯", "🍀", "⭐", "🌈", "☕", "🍻",
+];
+const reactionEmojiShape = /^(?:\p{Extended_Pictographic}|\p{Emoji_Presentation}|[0-9#*])(?:\uFE0F|\u20E3)?(?:\u200D(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0F|\u20E3)?)*$/u;
+const emojis = await (async () => {
+  try {
+    const mod = await import("./emoji-catalog.json", { with: { type: "json" } });
+    const catalog = mod?.default ?? mod;
+    if (!Array.isArray(catalog)) throw Error("emoji catalog unavailable");
+    const items = catalog
+      .flatMap(cat => (Array.isArray(cat?.items) ? cat.items : []))
+      .map(item => (Array.isArray(item) ? item[0] : null))
+      .filter(e => typeof e === "string" && e.length >= 1 && e.length <= 32 && reactionEmojiShape.test(e));
+    if (!items.length) throw Error("emoji catalog empty");
+    return new Set([...BASE_REACTION_EMOJIS, ...items]);
+  } catch {
+    return new Set([...BASE_REACTION_EMOJIS, ...FALLBACK_COMMON_EMOJIS]);
+  }
+})();
+export function isValidReactionEmoji(value) {
+  return typeof value === "string" && value.length >= 1 && value.length <= 32 &&
+    emojis.has(value) && reactionEmojiShape.test(value);
+}
 const cleanAffinityVersion = (v) => {
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
   const version = clean(v.version, 24), build = clean(v.build, 24), platform = clean(v.platform, 16);
@@ -180,7 +206,8 @@ export function roomState(board, { roomKey, base, currentSignature, saved, allow
       if (requestId && delivered.get(m).has(requestId)) return state(body.rev, body.feedSeq, m);
       if (!["chat", "comment", "reply", "reaction"].includes(body.kind)) throw Error("消息类型无效");
       const value = typeof body.text === "string" ? body.text.trim() : "";
-      if (!value || value.length > 600 || (body.kind === "reaction" && !emojis.includes(value))) throw Error("消息无效：请使用1至600字及支持的表情");
+      const validReaction = isValidReactionEmoji(value);
+      if (!value || value.length > 600 || (body.kind === "reaction" && !validReaction)) throw Error("消息无效：请使用1至600字及支持的表情");
       const hasTarget = body.target !== undefined && body.target !== null;
       const original = hasTarget && Number.isSafeInteger(body.target) ? entries.get(body.target) : null;
       if (hasTarget && !original) throw Error("目标消息不存在或不能回复");

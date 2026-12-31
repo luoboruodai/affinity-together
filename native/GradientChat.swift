@@ -1,21 +1,18 @@
 import AppKit
 import SwiftUI
 
-/// Reference CSS uses 28px text. The existing utility panel uses 13pt text, so all
-/// bubble geometry is converted by 13 / 28 (not macOS's screen backing scale).
-/// A 680px column becomes 316pt; the 310–350pt panel further limits that column.
+/// Bubble geometry is scaled to 13pt utility-panel text and capped to a 316pt column.
 enum GradientChatStyle {
   static let scale: CGFloat = 13 / 28
   static let font = NSFont.systemFont(ofSize: 13, weight: .medium)
   // Converted geometry is snapped to the product's 4pt spacing grid.
   static let horizontalPadding: CGFloat = 12
   static let verticalPadding: CGFloat = 8
-  static let radius: CGFloat = 20
+  static let radius: CGFloat = 15
   static let sideInset: CGFloat = 24
-  // Pinterest ref-1/2/3: tight same-author stack (4pt) and clear cross-author group (12pt).
+  // Tight same-author stack and clear cross-author group separation.
   static let insideGap: CGFloat = 4
   static let groupGap: CGFloat = 12
-  // Warm cream/sage tokens: mine accentFill #CDE098 + ink, theirs surface + ≤6% member tint + hairline.
   static let mineFill = PanelPalette.accentFill
   static let bodyText = PanelPalette.ink
   static func theirsFill(memberHex: String) -> NSColor {
@@ -43,7 +40,6 @@ enum GradientChatStyle {
   static let spring = Animation.spring(response: 0.4, dampingFraction: 1.0)
   static let entrance = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.28)
   static let theirs = Color(nsColor: PanelPalette.surface)
-  // Retained symbol for compatibility; palette is flat, not a teal gradient.
   static let stops: [Gradient.Stop] = [
     .init(color: Color(nsColor: PanelPalette.accentFill), location: 0),
     .init(color: Color(nsColor: PanelPalette.accentFill), location: 1),
@@ -268,9 +264,6 @@ private struct GradientScrollProbe: NSViewRepresentable {
   }
 }
 
-/// Only the existing room chat and its replies opt into this view. Callers retain
-/// their author/time, reaction menu, reaction buttons and thread navigation.
-/// Give each list/thread a distinct identity (and `.id(identity)` at the callsite).
 struct ChatBubbleMenuItem: Identifiable {
   let id: String
   let title: String
@@ -481,24 +474,16 @@ private struct GradientChatRow<Metadata: View, Actions: View, Footer: View>: Vie
           .modifier(BubbleContextMenu(items: menuItems))
           .overlay(alignment: .topLeading) {
             if !showsMetadata {
-              // Always-visible compact action in the outer gutter beside the bubble. Placed via
-              // .overlay, it adds ZERO layout height/width to the row and never covers body text.
               actions
-                .frame(width: 20, height: 20)
-                .scaleEffect(0.85)
-                .background(Circle().fill(Color(nsColor: PanelPalette.surface)))
+                .frame(width: 24, height: 24)
+                .background(Circle().fill(Color(nsColor: PanelPalette.surface)).frame(width: 20, height: 20))
                 .overlay(Circle().strokeBorder(Color(nsColor: PanelPalette.hairline), lineWidth: 0.75)
-                  .allowsHitTesting(false))
-                .offset(x: width + 2, y: 4)
+                  .frame(width: 20, height: 20).allowsHitTesting(false))
+                .contentShape(Rectangle())
+                .offset(x: mine ? -26 : width + 2, y: 4)
             }
           }
-          .background(GeometryReader { geometry in
-            GradientChatPaint(mine: mine, tintHex: entry.color,
-              top: geometry.frame(in: .named(space)).minY, threadHeight: threadHeight,
-              arrival: !arriving || visible ? 1 : 0, reduceMotion: reduceMotion)
-          })
-          .overlay(RoundedRectangle(cornerRadius: GradientChatStyle.radius, style: .continuous)
-            .strokeBorder(Color(nsColor: PanelPalette.hairline)))
+          .background(GradientChatPaint(mine: mine, tintHex: entry.color))
           .overlay(alignment: .topTrailing) {
             if unread {
               Circle().fill(Color(nsColor: PanelPalette.accentText)).frame(width: 6, height: 6)
@@ -565,21 +550,20 @@ private struct GradientChatEntrance: AnimatableModifier {
   }
 }
 
-/// Tail-free continuous-radius pastel-inspired bubbles translated to dark graphite.
-private struct GradientChatPaint: View, Animatable {
+/// Flat warm-cream bubble fill: sage for own messages, lightly tinted surface for others.
+private struct GradientChatPaint: View {
   let mine: Bool
-  var tintHex: String
-  var top: CGFloat
-  var threadHeight: CGFloat
-  var arrival: CGFloat
-  let reduceMotion: Bool
-  var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
-    get { .init(top, .init(threadHeight, arrival)) }
-    set { top = newValue.first; threadHeight = newValue.second.first; arrival = newValue.second.second }
+  let tintHex: String
+  private var fillColor: Color {
+    Color(nsColor: mine ? GradientChatStyle.mineFill : GradientChatStyle.theirsFill(memberHex: tintHex))
   }
   var body: some View {
-    RoundedRectangle(cornerRadius: GradientChatStyle.radius, style: .continuous)
-      .fill(Color(nsColor: mine ? GradientChatStyle.mineFill : GradientChatStyle.theirsFill(memberHex: tintHex)))
+    ZStack {
+      RoundedRectangle(cornerRadius: GradientChatStyle.radius, style: .circular)
+        .fill(Color(nsColor: PanelPalette.hairline))
+      RoundedRectangle(cornerRadius: max(1, GradientChatStyle.radius - 1), style: .circular)
+        .fill(fillColor).padding(1)
+    }
   }
 }
 

@@ -194,15 +194,32 @@ func TestWrapChipRowsAndCommentRowNonOverlapGeometry(t *testing.T) {
 				if f.ReplyHit.B > top+f.Height || f.ReplyAvatar.L < f.Header.L || f.ReplyText.R > f.ReplyHit.R {
 					t.Fatalf("reply strip geometry escapes bounds: %+v", f)
 				}
-				// Hit zones map back to expected actions.
-				if classifyCommentRootClick(f.ReplyText.L+1, (f.ReplyHit.T+f.ReplyHit.B)/2, f) != "reply" {
-					t.Fatal("click inside inline reply strip did not classify as reply")
+				if f.ReactBtn.R <= f.ReactBtn.L || f.ReactBtn.L < f.ReplyText.R || !pointInTasteRect((f.ReactBtn.L+f.ReactBtn.R)/2, (f.ReactBtn.T+f.ReactBtn.B)/2, f.ReplyHit) {
+					t.Fatalf("visible react button overlaps reply text or escapes reply strip: btn=%+v text=%+v", f.ReactBtn, f.ReplyText)
 				}
-				if chips > 0 && classifyCommentRootClick(f.Chips.L+1, (f.Chips.T+f.Chips.B)/2, f) != "react" {
-					t.Fatal("click inside chips row did not classify as react")
+				chipCount := int(chips)
+				cw := max(scale(10), (f.Chips.R-f.Chips.L-scale(6)*int32(chipCount-1))/max(int32(1), int32(chipCount)))
+				widths := make([]int32, chipCount)
+				for i := range widths {
+					widths[i] = cw
 				}
-				if classifyCommentRootClick(f.Body.L+1, f.Body.T+1, f) != "body" {
-					t.Fatal("click on body misclassified")
+				targets := commentRootTargetsForWidths(widths, f, scale(22), scale(4), scale(6))
+				// Reply text outside the react button stays inline reply (not picker).
+				rtx, rty := f.ReplyText.L+1, (f.ReplyText.T+f.ReplyText.B)/2
+				if h := hitReactionTargets(rtx, rty, targets); h.Kind != chipHitNone || !pointInTasteRect(rtx, rty, f.ReplyHit) {
+					t.Fatalf("reply text hit leaked into reaction targets: %+v", h)
+				}
+				if h := hitReactionTargets((f.ReactBtn.L+f.ReactBtn.R)/2, (f.ReactBtn.T+f.ReactBtn.B)/2, targets); h.Kind != chipHitAdd {
+					t.Fatalf("visible comment react button did not hit add target: %+v", h)
+				}
+				if chips > 0 && len(targets.Strip.Chips) > 0 {
+					rc := targets.Strip.Chips[0]
+					if h := hitReactionTargets((rc.L+rc.R)/2, (rc.T+rc.B)/2, targets); h.Kind != chipHitReaction || h.Index != 0 {
+						t.Fatalf("chip hit returned wrong reaction index: %+v", h)
+					}
+				}
+				if h := hitReactionTargets(f.Body.L+1, f.Body.T+1, targets); h.Kind != chipHitNone {
+					t.Fatal("click on body hit a reaction target")
 				}
 			}
 		}

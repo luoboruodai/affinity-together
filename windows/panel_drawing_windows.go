@@ -45,72 +45,53 @@ func paintChat(dc uintptr, r uiRect, mine bool, alpha float64, viewport int32) {
 }
 func drawBell(dc uintptr, r uiRect, unread bool) {
 	cx, cy := (r.L+r.R)/2, (r.T+r.B)/2
-	pen, _, _ := gdi.NewProc("CreatePen").Call(0, signed(max(int32(1), dpi(1))), uintptr(ink))
-	oldPen, _, _ := selectGDI.Call(dc, pen)
-	hollow, _, _ := gdi.NewProc("GetStockObject").Call(5)
-	oldBrush, _, _ := selectGDI.Call(dc, hollow)
-	gdi.NewProc("RoundRect").Call(dc, signed(cx-dpi(5)), signed(cy-dpi(7)), signed(cx+dpi(5)), signed(cy+dpi(4)), signed(dpi(8)), signed(dpi(8)))
-	gdi.NewProc("MoveToEx").Call(dc, signed(cx-dpi(7)), signed(cy+dpi(4)), 0)
-	gdi.NewProc("LineTo").Call(dc, signed(cx+dpi(7)), signed(cy+dpi(4)))
-	selectGDI.Call(dc, oldBrush)
-	selectGDI.Call(dc, oldPen)
-	gdi.NewProc("DeleteObject").Call(pen)
-	rounded(dc, uiRect{cx - dpi(1), cy + dpi(6), cx + dpi(2), cy + dpi(8)}, ink, dpi(2))
+	box := uiRect{cx - dpi(10), cy - dpi(10), cx + dpi(10), cy + dpi(10)}
+	drawKubaiOr(dc, "bell", "ink", box, func() {
+		pen, _, _ := gdi.NewProc("CreatePen").Call(0, signed(max(int32(1), dpi(1))), uintptr(cInk))
+		oldPen, _, _ := selectGDI.Call(dc, pen)
+		hollow, _, _ := gdi.NewProc("GetStockObject").Call(5)
+		oldBrush, _, _ := selectGDI.Call(dc, hollow)
+		gdi.NewProc("RoundRect").Call(dc, signed(cx-dpi(5)), signed(cy-dpi(7)), signed(cx+dpi(5)), signed(cy+dpi(4)), signed(dpi(8)), signed(dpi(8)))
+		gdi.NewProc("MoveToEx").Call(dc, signed(cx-dpi(7)), signed(cy+dpi(4)), 0)
+		gdi.NewProc("LineTo").Call(dc, signed(cx+dpi(7)), signed(cy+dpi(4)))
+		selectGDI.Call(dc, oldBrush)
+		selectGDI.Call(dc, oldPen)
+		gdi.NewProc("DeleteObject").Call(pen)
+		rounded(dc, uiRect{cx - dpi(1), cy + dpi(6), cx + dpi(2), cy + dpi(8)}, cInk, dpi(2))
+	})
 	if unread {
-		drawCircle(dc, r.R-dpi(8), r.T+dpi(4), dpi(6), accent, 0, 0)
+		drawCircle(dc, r.R-dpi(8), r.T+dpi(4), dpi(6), cAccentText, bg, dpi(1))
 	}
 }
+
 func (p *panel) drawFeedback(d *uiDraw) bool {
 	id, dc, r := int(d.ID), d.DC, d.Box
 	if id == statusID {
+		p.drawStatusBar(dc, r)
+		return true
+	}
+	if id == retryID {
 		fill(dc, r, bg)
-		text := getText(d.Window)
-		if text == "" {
-			return true
+		showRecover := p.statusRowActions().ShowRecover
+		fg := cAccentText
+		if showRecover {
+			fg = cCoralInk
 		}
-		isErr := p.issue != "" || p.errors[p.key()] != "" || p.reactionFail != nil
-		if p.spectator && !isErr {
-			pillW := min(r.R-r.L, captionWidthWithFont(dc, text, smallFont)+dpi(18))
-			pillH := min(r.B-r.T, dpi(22))
-			pill := uiRect{r.L, (r.T + r.B - pillH) / 2, r.L + pillW, (r.T + r.B + pillH) / 2}
-			rounded(dc, pill, cAccentFill, pillH/2)
-			ti := pill
-			ti.L += dpi(9)
-			ti.R -= dpi(9)
-			label(dc, text, &ti, smallFont, cInk, 0x24|0x8000)
-			return true
+		pill := uiRect{r.L, r.T, r.R, r.B}
+		if showRecover {
+			roundedBorder(dc, pill, cCoralSoft, cCoralSoft, (pill.B-pill.T)/2, dpi(1))
+		} else {
+			roundedBorder(dc, pill, cSurface, cHairline, (pill.B-pill.T)/2, dpi(1))
 		}
-		color := cSecondary
-		if isErr {
-			color = cCoralInk
-		}
-		tr := r
-		if isErr {
-			drawWarnIcon(dc, r.L+dpi(7), (r.T+r.B)/2, color)
-			tr.L += dpi(18)
-		} else if p.joined && p.tab == "comments" && p.thread == 0 && p.status == "" && !p.closed && !p.recovering {
-			drawLayersIcon(dc, r.L+dpi(7), (r.T+r.B)/2, cSecondary)
-			tr.L += dpi(20)
-		}
-		if !p.joined && p.busy && p.transferTotal > 0 {
-			barTop := r.B - dpi(8)
-			bar := uiRect{r.L, barTop, r.R, barTop + dpi(4)}
-			rounded(dc, bar, cRaised, dpi(2))
-			frac := math.Min(1, math.Max(0, float64(p.transferLoaded)/float64(max(1, p.transferTotal))))
-			fillW := max(dpi(4), int32(math.Round(float64(bar.R-bar.L)*frac)))
-			rounded(dc, uiRect{bar.L, bar.T, min(bar.R, bar.L+fillW), bar.B}, cAccentFill, dpi(2))
-			tr.B = barTop - dpi(4)
-		}
-		flags := uint32(0x10 | 0x8000)
-		if p.joined && !isErr {
-			flags = 0x24 | 0x8000
-		}
-		label(dc, text, &tr, smallFont, color, flags)
+		label(dc, getText(d.Window), &pill, smallFont, fg, 0x25)
 		return true
 	}
 	if id == infoCloseID {
 		fill(dc, r, cSurface)
-		label(dc, "×", &r, panelFont, cSecondary, 0x25)
+		icx, icy := (r.L+r.R)/2, (r.T+r.B)/2
+		drawKubaiOr(dc, "x", "muted", uiRect{icx - dpi(8), icy - dpi(8), icx + dpi(8), icy + dpi(8)}, func() {
+			label(dc, "×", &r, panelFont, cSecondary, 0x25)
+		})
 		return true
 	}
 	if id == replyCancelID {
@@ -149,14 +130,19 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 	if id == roomMenuID {
 		fill(dc, r, bg)
 		cx, cy := (r.L+r.R)/2, (r.T+r.B)/2
-		for _, x := range []int32{cx - dpi(5), cx, cx + dpi(5)} {
-			drawCircle(dc, x-dpi(1), cy-dpi(1), dpi(3), accent, 0, 0)
-		}
+		drawKubaiOr(dc, "more-horizontal", "ink", uiRect{cx - dpi(10), cy - dpi(10), cx + dpi(10), cy + dpi(10)}, func() {
+			for _, x := range []int32{cx - dpi(5), cx, cx + dpi(5)} {
+				drawCircle(dc, x-dpi(1), cy-dpi(1), dpi(3), cInk, 0, 0)
+			}
+		})
 		return true
 	}
 	if id == historyCloseID || id >= noticeCloseFirstID && id < noticeCloseFirstID+3 {
 		fill(dc, r, cSurface)
-		label(dc, "×", &r, panelFont, cSecondary, 0x25)
+		icx, icy := (r.L+r.R)/2, (r.T+r.B)/2
+		drawKubaiOr(dc, "x", "muted", uiRect{icx - dpi(8), icy - dpi(8), icx + dpi(8), icy + dpi(8)}, func() {
+			label(dc, "×", &r, panelFont, cSecondary, 0x25)
+		})
 		return true
 	}
 	if id == toastID {
@@ -168,7 +154,9 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 		totalW := iconW + dpi(6) + tw
 		startX := r.L + (r.R-r.L-totalW)/2
 		checkRect := uiRect{startX, r.T, startX + iconW, r.B}
-		label(dc, "✓", &checkRect, panelBoldFont, accent, 0x25)
+		drawKubaiOr(dc, "check", "accent", uiRect{startX, (r.T+r.B)/2 - dpi(7), startX + iconW, (r.T+r.B)/2 + dpi(7)}, func() {
+			label(dc, "✓", &checkRect, panelBoldFont, accent, 0x25)
+		})
 		textRect := uiRect{startX + iconW + dpi(6), r.T, r.R - dpi(12), r.B}
 		label(dc, text, &textRect, panelFont, ink, 0x24)
 		return true
@@ -182,20 +170,20 @@ func (p *panel) drawFeedback(d *uiDraw) bool {
 		n := cards[i]
 		fill(dc, r, bg)
 		roundedBorder(dc, r, cSurface, cHairline, dpi(14), dpi(1))
-		drawAvatar(dc, map[string]any{"name": n.author, "color": n.color}, dpi(12), dpi(12), dpi(24), 0, 0)
+		drawAvatar(dc, map[string]any{"name": n.author, "color": n.color}, r.L+dpi(12), r.T+dpi(12), dpi(24), 0, 0)
 		clock := formatClock(n.timestamp)
 		clockW := int32(0)
 		if clock != "" {
 			clockW = captionWidth(dc, clock)
-			cr := uiRect{r.R - dpi(36) - clockW, dpi(12), r.R - dpi(36), dpi(36)}
+			cr := uiRect{r.R - dpi(36) - clockW, r.T + dpi(12), r.R - dpi(36), r.T + dpi(36)}
 			label(dc, clock, &cr, smallFont, muted, 0x24)
 		}
 		titleRight := r.R - dpi(40) - clockW
-		title := uiRect{dpi(44), dpi(12), max(dpi(44), titleRight), dpi(36)}
+		title := uiRect{r.L + dpi(44), r.T + dpi(12), max(r.L+dpi(44), titleRight), r.T + dpi(36)}
 		label(dc, n.author, &title, panelBoldFont, ink, 0x8024)
-		body := uiRect{dpi(12), dpi(42), r.R - dpi(12), dpi(68)}
+		body := uiRect{r.L + dpi(12), r.T + dpi(42), r.R - dpi(12), r.T + dpi(68)}
 		label(dc, n.body, &body, panelFont, ink, 0x8020)
-		action := uiRect{dpi(12), dpi(70), r.R - dpi(12), r.B - dpi(8)}
+		action := uiRect{r.L + dpi(12), r.T + dpi(70), r.R - dpi(12), r.B - dpi(8)}
 		label(dc, "打开讨论", &action, smallFont, accent, 0x24)
 		return true
 	}
@@ -334,39 +322,93 @@ func (p *panel) reactionChipTextsAndWidths(dc uintptr, e map[string]any) ([]stri
 	return texts, widths
 }
 
-func (p *panel) reactionChipRows(dc uintptr, e map[string]any, maxWidth int32) int32 {
+func (p *panel) reactionChipRows(dc uintptr, e map[string]any, maxWidth int32, includeGhost bool) int32 {
 	_, widths := p.reactionChipTextsAndWidths(dc, e)
+	if !includeGhost && len(widths) > 0 {
+		widths = widths[:len(widths)-1] // drop trailing ghost width
+	}
 	return wrapChipRows(widths, maxWidth, dpi(6))
 }
 
-func (p *panel) drawReactionChips(dc uintptr, e map[string]any, x, y, maxRight int32, mineAlign bool) int32 {
-	texts, widths := p.reactionChipTextsAndWidths(dc, e)
-	avail := chatChipAvailWidth(x, maxRight)
-	if len(texts) == 0 || avail <= 0 {
-		return y
-	}
+func (p *panel) drawChipStrip(dc uintptr, e map[string]any, texts []string, strip chipStripLayout) {
 	chipH := dpi(22)
-	xs, rows := chipLayoutPositions(widths, avail, dpi(6))
-	maxRow := int32(0)
 	reactions := p.effectiveReactions(e)
-	for i, txt := range texts {
-		if rows[i] > maxRow {
-			maxRow = rows[i]
+	for i, rect := range strip.Chips {
+		if i >= len(texts) {
+			break
 		}
-		box := uiRect{x + xs[i], y + rows[i]*(chipH+dpi(4)), min(maxRight, x+xs[i]+widths[i]), y + rows[i]*(chipH+dpi(4)) + chipH}
-		if i < len(reactions) {
-			if yes(reactions[i], "mine") {
-				roundedBorder(dc, box, cMineChip, cAccentText, chipH/2, dpi(1))
-			} else {
-				roundedBorder(dc, box, cSurface, cHairline, chipH/2, dpi(1))
-			}
-			label(dc, txt, &box, smallFont, cInk, 0x25)
+		box := tasteToUIRect(rect)
+		if i < len(reactions) && yes(reactions[i], "mine") {
+			roundedBorder(dc, box, cMineChip, cAccentText, chipH/2, dpi(1))
 		} else {
-			roundedBorder(dc, box, bg, cHairline, chipH/2, dpi(1))
-			label(dc, txt, &box, smallFont, cSecondary, 0x25)
+			roundedBorder(dc, box, cSurface, cHairline, chipH/2, dpi(1))
 		}
+		label(dc, texts[i], &box, smallFont, cInk, 0x25)
 	}
-	return y + chipRowsHeightPx(maxRow+1, chipH, dpi(4))
+	if strip.HasGhost {
+		box := tasteToUIRect(strip.Ghost)
+		roundedBorder(dc, box, cSurface, cHairline, chipH/2, dpi(1))
+		icx, icy := (box.L+box.R)/2, (box.T+box.B)/2
+		drawKubaiOr(dc, "smile", "muted", uiRect{icx - dpi(7), icy - dpi(7), icx + dpi(7), icy + dpi(7)}, func() {
+			drawSmileIcon(dc, icx, icy, cSecondary)
+		})
+	}
+}
+
+func (p *panel) drawReactionAddPill(dc uintptr, r tasteRect, alpha float64) {
+	box := tasteToUIRect(r)
+	if box.R <= box.L || box.B <= box.T {
+		return
+	}
+	roundedBorder(dc, box, blend(bg, cRaised, alpha), blend(bg, cHairline, alpha), (box.B-box.T)/2, dpi(1))
+	icx, icy := (box.L+box.R)/2, (box.T+box.B)/2
+	fg := blend(bg, cAccentText, alpha)
+	drawKubaiOr(dc, "smile", "accent", uiRect{icx - dpi(8), icy - dpi(8), icx + dpi(8), icy + dpi(8)}, func() {
+		drawSmileIcon(dc, icx, icy, fg)
+	})
+}
+
+func (p *panel) reactionStripInputs(dc uintptr, e map[string]any, includeGhost bool) (int, []string, []int32) {
+	rawTexts, rawWidths := p.reactionChipTextsAndWidths(dc, e)
+	chipCount := len(p.effectiveReactions(e))
+	return splitReactionStripLayout(rawTexts, rawWidths, chipCount, includeGhost)
+}
+
+func (p *panel) commentRootReactionTargets(dc uintptr, e map[string]any, f commentRootFrames) (reactionTargets, []string) {
+	_, texts, widths := p.reactionStripInputs(dc, e, false)
+	return commentRootTargetsForWidths(widths, f, dpi(22), dpi(4), dpi(6)), texts
+}
+
+func (p *panel) chatRowOffset(e map[string]any) (float64, int32) {
+	alpha := 1.0
+	if at, ok := p.arrivals[num(e, "id")]; ok {
+		alpha = math.Min(1, time.Since(at).Seconds()/.44)
+	}
+	if p.reduceMotion {
+		alpha = 1
+	}
+	return alpha, int32(math.Round(-6 * (1 - alpha)))
+}
+
+func (p *panel) chatReactionTargets(dc uintptr, e map[string]any, cf chatRowFrames, r uiRect, offset int32) (reactionTargets, []string) {
+	chipCount, texts, widths := p.reactionStripInputs(dc, e, true)
+	g := chatReactionGeom{
+		RowL: r.L, RowTVisual: r.T + offset, RowR: r.R,
+		BubbleTVisual: cf.bubble.T + offset, ChipsTopVisual: cf.chipsY + offset,
+		BubbleL: cf.bubble.L, BubbleR: cf.bubble.R,
+		Own: str(e, "authorId") == p.me, Grouped: cf.grouped,
+	}
+	return chatReactionTargetsForWidths(widths, chipCount, g, dpi(22), dpi(4), dpi(6), dpi), texts
+}
+
+func (p *panel) commentDetailReactionTargets(dc uintptr, e map[string]any, r uiRect) (reactionTargets, []string) {
+	chipCount, texts, widths := p.reactionStripInputs(dc, e, false)
+	contentL := r.L + dpi(48)
+	bh := p.bodyTextHeight(dc, max(dpi(60), r.R-contentL-dpi(16)), str(e, "body"))
+	cy := r.T + dpi(32) + bh + dpi(4)
+	strip := chipStripBoxes(widths, chipCount, contentL, cy, r.R-dpi(16), dpi(22), dpi(4), dpi(6), false)
+	add := tasteRect{r.R - dpi(40), r.T + dpi(7), r.R - dpi(12), r.T + dpi(31)}
+	return reactionTargets{Strip: strip, Add: add, HasAdd: true}, texts
 }
 
 func (p *panel) mentionNames() []string {
@@ -481,7 +523,7 @@ func drawSoftAvatar(dc uintptr, person map[string]any, x, y, side, haloPad int32
 func (p *panel) commentRootLayout(dc uintptr, rowL, rowT, rowW int32, e map[string]any) commentRootFrames {
 	textW := max(dpi(60), rowW-dpi(50)-dpi(16))
 	bodyH := p.bodyTextHeight(dc, textW, str(e, "body"))
-	chipRows := p.reactionChipRows(dc, e, textW)
+	chipRows := p.reactionChipRows(dc, e, textW, false)
 	return computeCommentRootFrames(rowL, rowT, rowW, bodyH, chipRows, dpi)
 }
 
@@ -527,7 +569,7 @@ func (p *panel) chatRowLayout(dc uintptr, rL, rT, rowW, index int32, e map[strin
 		bx = rL + rowW - bw - sideInset
 	}
 	topOff := dpi(26)
-	bylineRow := uiRect{rL + dpi(8), rT + dpi(2), rL + rowW - dpi(8), rT + dpi(22)}
+	bylineRow := uiRect{rL + dpi(8), rT + dpi(2), rL + rowW - dpi(44), rT + dpi(22)}
 	if grouped {
 		topOff = 0
 	}
@@ -536,7 +578,7 @@ func (p *panel) chatRowLayout(dc uintptr, rL, rT, rowW, index int32, e map[strin
 	chipAvail := chatChipAvailWidth(bubble.L, bubble.R)
 	chipRows := int32(0)
 	if index >= 0 && index < int32(len(p.display)) {
-		chipRows = p.reactionChipRows(dc, e, chipAvail)
+		chipRows = p.reactionChipRows(dc, e, chipAvail, true)
 	}
 	contentBottom := bubble.B
 	if chipRows > 0 {
@@ -582,8 +624,8 @@ func (p *panel) measureListItemHeight(dc uintptr, width int32, index int) int32 
 	if p.tab == "comments" && p.thread > 0 {
 		textW := max(dpi(60), width-dpi(48)-dpi(16))
 		bh := p.bodyTextHeight(dc, textW, str(e, "body"))
-		chipRows := p.reactionChipRows(dc, e, textW)
-		// Draw places body at r.T+32, chips at body.B+4 (chipH 22 / gap 4), bottom pad 8.
+		chipRows := p.reactionChipRows(dc, e, textW, false)
+		// Must match vertical slots used in drawDiscussion below.
 		bodyBottom := dpi(32) + bh
 		h := bodyBottom + dpi(8)
 		if chipRows > 0 {
@@ -605,7 +647,6 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 	if timestamp, ok := e["time"].(float64); ok {
 		clock = formatClock(timestamp)
 	}
-	// Activity tab: matches Mac message(e, interactions: false)
 	if p.tab == "activity" {
 		drawSoftAvatar(dc, e, r.L+dpi(16), r.T+dpi(8), dpi(24), dpi(2), p.isOnlineAuthor(e), bg)
 		contentL := r.L + dpi(48)
@@ -665,8 +706,9 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 			}
 		}
 		p.drawMentionText(dc, str(e, "body"), tasteToUIRect(f.Body), cInk, mentionAccentOn(cardFill), dpi(19))
-		if f.Chips.B > f.Chips.T {
-			p.drawReactionChips(dc, e, f.Chips.L, f.Chips.T, f.Chips.R, false)
+		targets, texts := p.commentRootReactionTargets(dc, e, f)
+		if f.Chips.B > f.Chips.T && len(targets.Strip.Chips) > 0 {
+			p.drawChipStrip(dc, e, texts, targets.Strip)
 		}
 		fill(dc, uiRect{cardRect.L + dpi(10), f.ReplyHit.T, cardRect.R - dpi(10), f.ReplyHit.T + dpi(1)}, cHairline)
 		av := f.ReplyAvatar
@@ -677,6 +719,7 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 		} else {
 			label(dc, "回复 "+str(e, "name")+"…", &rt, smallFont, cSecondary, 0x24)
 		}
+		p.drawReactionAddPill(dc, targets.Add, 1)
 		return
 	}
 	// Comment thread detail (explicit subpage from canvas pin / notification).
@@ -692,30 +735,23 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 			clockBox := uiRect{nameBox.R + dpi(8), y, contentR, y + dpi(18)}
 			label(dc, clock, &clockBox, smallFont, muted, 0x24)
 		}
-		drawSmileIcon(dc, r.R-dpi(26), y+dpi(9), accent)
+		targets, texts := p.commentDetailReactionTargets(dc, e, r)
+		p.drawReactionAddPill(dc, targets.Add, 1)
 		bh := p.bodyTextHeight(dc, max(dpi(60), r.R-contentL-dpi(16)), str(e, "body"))
 		body := uiRect{contentL, r.T + dpi(32), r.R - dpi(16), r.T + dpi(32) + bh}
 		p.drawMentionText(dc, str(e, "body"), body, cInk, mentionAccentOn(bg), dpi(19))
-		cy := body.B + dpi(4)
-		if len(p.effectiveReactions(e)) > 0 {
-			p.drawReactionChips(dc, e, contentL, cy, r.R-dpi(16), false)
+		if len(targets.Strip.Chips) > 0 {
+			p.drawChipStrip(dc, e, texts, targets.Strip)
 		}
 		if num(e, "id") == p.thread {
 			fill(dc, uiRect{r.L, r.B - dpi(1), r.R, r.B}, dividerBg)
 		}
 		return
 	}
-	// Chat bubbles: soft sage for mine, 10% member wash for peers, grouped spacing.
+	// Own bubble uses accentFill; peer bubble uses peerBubbleFill wash.
 	own := str(e, "authorId") == p.me
-	alpha := 1.0
-	if at, ok := p.arrivals[num(e, "id")]; ok {
-		alpha = math.Min(1, time.Since(at).Seconds()/.44)
-	}
-	if p.reduceMotion {
-		alpha = 1
-	}
+	alpha, offset := p.chatRowOffset(e)
 	cf := p.chatRowLayout(dc, r.L, r.T, r.R-r.L, int32(d.Item), e)
-	offset := int32(math.Round(-6 * (1 - alpha)))
 	rOffset := func(rc uiRect) uiRect { return uiRect{rc.L, rc.T + offset, rc.R, rc.B + offset} }
 	bubble := rOffset(cf.bubble)
 	if !cf.grouped {
@@ -742,8 +778,11 @@ func (p *panel) drawDiscussion(d *uiDraw) {
 	if p.thread == 0 && p.unread(num(e, "id")) {
 		drawCircle(dc, bubble.R-dpi(4), bubble.T-dpi(2), dpi(6), cAccentText, 0, 0)
 	}
-	if cf.hasChips {
-		p.drawReactionChips(dc, e, bubble.L, cf.chipsY+offset, bubble.R, own)
+	targets, texts := p.chatReactionTargets(dc, e, cf, r, offset)
+	if len(targets.Strip.Chips) > 0 {
+		p.drawChipStrip(dc, e, texts, targets.Strip)
+	} else if targets.HasAdd {
+		p.drawReactionAddPill(dc, targets.Add, alpha)
 	}
 }
 func paintBubbleSoft(dc uintptr, r uiRect, fillColor, borderColor uint32, radius int32) {
@@ -762,8 +801,8 @@ func editPlaceholderProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 				defer ui32.NewProc("ReleaseDC").Call(h, dc)
 			}
 			r := client(h)
-			r.L += dpi(8)
-			r.R -= dpi(8)
+			r.L += dpi(4)
+			r.R -= dpi(4)
 			label(dc, hint, &r, panelFont, muted, 0x24|0x8000)
 		}
 	}
@@ -774,128 +813,172 @@ func editPlaceholderProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 }
 
 func discussionListProc(h uintptr, msg uint32, w, l uintptr) uintptr {
-	if msg == 0x14 && len(ui.display) == 0 && !ui.stateLoaded && ui.joined && time.Since(ui.joinedAt) >= 300*time.Millisecond {
+	if msg == 0x14 && len(ui.display) == 0 {
 		r := client(h)
 		fill(w, r, bg)
-		skel := cRaised
-		for i := int32(0); i < 3; i++ {
-			y := dpi(12) + i*dpi(82)
-			drawCircle(w, dpi(16), y, dpi(27), skel, 0, 0)
-			rounded(w, uiRect{dpi(55), y + dpi(2), dpi(155), y + dpi(12)}, skel, dpi(5))
-			rounded(w, uiRect{dpi(55), y + dpi(20), min(r.R-dpi(16), dpi(240-i*18)), y + dpi(32)}, skel, dpi(6))
-			rounded(w, uiRect{dpi(55), y + dpi(40), min(r.R-dpi(16), dpi(190)), y + dpi(52)}, skel, dpi(6))
-			fill(w, uiRect{dpi(52), y + dpi(72), r.R, y + dpi(73)}, dividerBg)
+		if ui.joined && !ui.stateLoaded && time.Since(ui.joinedAt) >= 300*time.Millisecond {
+			skel := cRaised
+			for i := int32(0); i < 3; i++ {
+				y := dpi(12) + i*dpi(82)
+				drawCircle(w, dpi(16), y, dpi(27), skel, 0, 0)
+				rounded(w, uiRect{dpi(55), y + dpi(2), dpi(155), y + dpi(12)}, skel, dpi(5))
+				rounded(w, uiRect{dpi(55), y + dpi(20), min(r.R-dpi(16), dpi(240-i*18)), y + dpi(32)}, skel, dpi(6))
+				rounded(w, uiRect{dpi(55), y + dpi(40), min(r.R-dpi(16), dpi(190)), y + dpi(52)}, skel, dpi(6))
+				fill(w, uiRect{dpi(52), y + dpi(72), r.R, y + dpi(73)}, dividerBg)
+			}
+			return 1
+		}
+		if ui.joined && ui.stateLoaded {
+			ui.drawEmptyState(w, r)
 		}
 		return 1
 	}
 	result, _, _ := ui32.NewProc("CallWindowProcW").Call(ui.listOriginal, h, uintptr(msg), w, l)
 	if msg == 0x202 || msg == 0x205 {
+		x := int32(int16(l & 0xffff))
+		y := int32(int16(l >> 16 & 0xffff))
+		if msg == 0x202 && len(ui.display) == 0 && ui.joined && ui.stateLoaded {
+			spec, layout := ui.currentEmptySpecAndLayout(client(h))
+			if action := emptyStateActionAt(x, y, layout, spec); action != "" {
+				ui.handleEmptyAction(action)
+			}
+			return result
+		}
 		hit := send(h, 0x1a9, 0, l)
 		index := int(hit & 0xffff)
 		if hit>>16 != 0 || index >= len(ui.display) {
 			return result
 		}
 		e := ui.display[index]
-		x := int32(int16(l & 0xffff))
-		if ui.thread == 0 && ui.tab == "comments" && msg == 0x202 {
-			var itemBox uiRect
-			if int32(send(h, 0x198, uintptr(index), addr(&itemBox))) == -1 {
-				return result
-			}
-			y := int32(int16(l >> 16 & 0xffff))
-			dc, _, _ := ui32.NewProc("GetDC").Call(h)
-			f := ui.commentRootLayout(dc, itemBox.L, itemBox.T, itemBox.R-itemBox.L, e)
-			ui32.NewProc("ReleaseDC").Call(h, dc)
-			switch classifyCommentRootClick(x, y, f) {
-			case "reply":
-				ui.bindInlineReply(num(e, "id"))
-			case "react":
-				ui.emojiMenuFor(num(e, "id"), h)
-			default:
-				if x > client(h).R-dpi(32) {
-					ui.emojiMenuFor(num(e, "id"), h)
-				} else {
-					ui.openThread(num(e, "id"))
-				}
-			}
+		if ui.tab == "activity" {
 			return result
 		}
-		if msg == 0x205 || x > client(h).R-dpi(32) {
+		if msg == 0x205 {
 			ui.emojiMenuFor(num(e, "id"), h)
 			return result
 		}
-		if ui.thread == 0 && ui.tab == "comments" {
-			ui.bindInlineReply(num(e, "id"))
-		} else if ui.thread == 0 && ui.tab == "chat" {
-			ui.markThreadRead(num(e, "id"))
-			invalidate(h)
+		var itemBox uiRect
+		if int32(send(h, 0x198, uintptr(index), addr(&itemBox))) == -1 {
+			return result
 		}
+		targetID := num(e, "id")
+		emojis := reactionEmojisOf(ui.effectiveReactions(e))
+		var rootFrames commentRootFrames
+		var targets reactionTargets
+		dc, _, _ := ui32.NewProc("GetDC").Call(h)
+		switch {
+		case ui.thread == 0 && ui.tab == "comments":
+			rootFrames = ui.commentRootLayout(dc, itemBox.L, itemBox.T, itemBox.R-itemBox.L, e)
+			targets, _ = ui.commentRootReactionTargets(dc, e, rootFrames)
+		case ui.tab == "comments" && ui.thread > 0:
+			targets, _ = ui.commentDetailReactionTargets(dc, e, itemBox)
+		default:
+			cf := ui.chatRowLayout(dc, itemBox.L, itemBox.T, itemBox.R-itemBox.L, int32(index), e)
+			_, offset := ui.chatRowOffset(e)
+			targets, _ = ui.chatReactionTargets(dc, e, cf, itemBox, offset)
+		}
+		ui32.NewProc("ReleaseDC").Call(h, dc)
+
+		action, emoji := reactionHitAction(hitReactionTargets(x, y, targets), emojis)
+		switch action {
+		case "toggle":
+			// Existing chip toggles via sendReaction (keeps optimistic/requestId/retry).
+			ui.sendReaction(emoji, targetID)
+			return result
+		case "picker":
+			ui.emojiMenuFor(targetID, h)
+			return result
+		}
+		if ui.thread == 0 && ui.tab == "comments" {
+			if pointInTasteRect(x, y, rootFrames.ReplyHit) {
+				ui.bindInlineReply(targetID)
+			} else {
+				ui.openThread(targetID)
+			}
+			return result
+		}
+		ui.markThreadRead(targetID)
+		invalidate(h)
 	}
 	return result
 }
+
+// emojiMenuFor opens the full composer emoji picker in reaction mode for target.
 func (p *panel) emojiMenuFor(target int, trigger uintptr) {
-	if p.closed || p.leaving {
+	if p.closed || p.leaving || target <= 0 {
 		return
 	}
-	menu, _, _ := ui32.NewProc("CreatePopupMenu").Call()
-	defer ui32.NewProc("DestroyMenu").Call(menu)
-	symbols := []string{"👍", "❤️", "🎉", "👀", "✅"}
-	for i, e := range symbols {
-		ui32.NewProc("AppendMenuW").Call(menu, 0, uintptr(i+1), addr(ptr(e)))
+	var box uiRect
+	found := false
+	listHwnd := p.controls[listID]
+	if listHwnd != 0 {
+		for i, e := range p.display {
+			if num(e, "id") == target {
+				var itemBox uiRect
+				if int32(send(listHwnd, 0x198, uintptr(i), addr(&itemBox))) != -1 {
+					tl := uiPoint{itemBox.L, itemBox.T}
+					br := uiPoint{itemBox.R, itemBox.B}
+					ui32.NewProc("ClientToScreen").Call(listHwnd, addr(&tl))
+					ui32.NewProc("ClientToScreen").Call(listHwnd, addr(&br))
+					box = uiRect{tl.X, tl.Y, br.X, br.Y}
+					found = true
+				}
+				break
+			}
+		}
 	}
-	var pt uiPoint
-	ui32.NewProc("GetCursorPos").Call(addr(&pt))
-	var triggerBox uiRect
-	ui32.NewProc("GetWindowRect").Call(trigger, addr(&triggerBox))
-	if pt.X < triggerBox.L || pt.X > triggerBox.R || pt.Y < triggerBox.T || pt.Y > triggerBox.B {
-		pt = uiPoint{triggerBox.R, triggerBox.T - dpi(8)}
-	} else {
-		pt.Y += dpi(8)
+	if !found {
+		if trigger != 0 {
+			ui32.NewProc("GetWindowRect").Call(trigger, addr(&box))
+		} else {
+			var pt uiPoint
+			ui32.NewProc("GetCursorPos").Call(addr(&pt))
+			box = uiRect{pt.X - dpi(8), pt.Y - dpi(8), pt.X + dpi(8), pt.Y + dpi(8)}
+		}
 	}
-	choice, _, _ := ui32.NewProc("TrackPopupMenu").Call(menu, 0x120, signed(pt.X), signed(pt.Y), 0, p.h, 0)
-	if choice == 0 || int(choice) > len(symbols) {
+	p.openEmojiPickerReact(target, box)
+}
+
+func (p *panel) sendReaction(emoji string, target int) {
+	if strings.TrimSpace(emoji) == "" || target <= 0 || p.closed || p.leaving {
 		return
 	}
 	for _, outgoing := range p.reactions {
-		if num(outgoing, "target") == target && str(outgoing, "text") == symbols[choice-1] {
+		if num(outgoing, "target") == target && str(outgoing, "text") == emoji {
 			return
 		}
 	}
 	req := newID()
-	packet := map[string]any{"op": "say", "kind": "reaction", "text": symbols[choice-1], "requestId": req}
-	if target > 0 {
-		packet["target"] = target
-	}
+	packet := map[string]any{"op": "say", "kind": "reaction", "text": emoji, "requestId": req, "target": target}
 	for id, previous := range p.failedReactions {
-		if num(previous, "target") == target && str(previous, "text") == symbols[choice-1] {
+		if num(previous, "target") == target && str(previous, "text") == emoji {
 			packet = previous
 			req = id
 			delete(p.failedReactions, id)
 			break
 		}
 	}
-	if target > 0 {
-		if p.optimisticReactions == nil {
-			p.optimisticReactions = map[int]map[string]bool{}
-		}
-		if p.optimisticReactions[target] == nil {
-			p.optimisticReactions[target] = map[string]bool{}
-		}
-		currentMine := false
-		for _, entry := range p.entries {
-			if num(entry, "id") == target {
-				for _, r := range p.effectiveReactions(entry) {
-					if str(r, "emoji") == symbols[choice-1] {
-						currentMine = yes(r, "mine")
-					}
-				}
-				break
-			}
-		}
-		p.optimisticReactions[target][symbols[choice-1]] = !currentMine
-		invalidate(p.controls[listID])
+	if p.optimisticReactions == nil {
+		p.optimisticReactions = map[int]map[string]bool{}
 	}
+	if p.optimisticReactions[target] == nil {
+		p.optimisticReactions[target] = map[string]bool{}
+	}
+	currentMine := false
+	for _, entry := range p.entries {
+		if num(entry, "id") == target {
+			for _, r := range p.effectiveReactions(entry) {
+				if str(r, "emoji") == emoji {
+					currentMine = yes(r, "mine")
+				}
+			}
+			break
+		}
+	}
+	p.optimisticReactions[target][emoji] = !currentMine
+	invalidate(p.controls[listID])
 	p.reactionFail = p.firstReactionFailure()
 	p.reactions[req] = packet
 	p.bridge.send(packet)
+	p.refresh()
 }

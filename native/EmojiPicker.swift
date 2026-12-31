@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct EmojiItem: Identifiable, Hashable {
@@ -82,26 +83,37 @@ enum EmojiCatalog {
   }
 }
 
-// uispace emoji-picker layout brought to native SwiftUI: search on top, category grid,
-// one-row category tab bar at the bottom, live preview strip, arrow-key navigation.
 struct EmojiPickerView: View {
-  var onPick: (String) -> Void
+  let onPick: (String) -> Void
+  let onReact: ((String) -> Void)?
+
+  init(onPick: @escaping (String) -> Void, onReact: ((String) -> Void)? = nil) {
+    self.onPick = onPick
+    self.onReact = onReact
+  }
 
   private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 8)
   private let recentKey = "TogetherRecentEmoji"
+  private let quickReactions = ["👍", "❤️", "🎉", "👀", "✅"]
   private let accent = Color(nsColor: PanelPalette.accentText)
   private let accentFill = Color(nsColor: PanelPalette.accentFill)
   private let background = Color(nsColor: PanelPalette.surface)
   private let field = Color(nsColor: PanelPalette.raised)
 
+  @Environment(\.panelSize) private var panelSize
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var query = ""
   @State private var activeTab = "smileys"
   @State private var highlighted = 0
   @State private var hovered: EmojiItem?
   @State private var recent: [String] = UserDefaults.standard.stringArray(forKey: "TogetherRecentEmoji") ?? []
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @FocusState private var searchFocus: Bool
   @FocusState private var gridFocus: Bool
+
+  private var isReactMode: Bool { onReact != nil }
+
+  private var width: CGFloat { min(300, max(272, panelSize.width - 16)) }
+  private var gridMaxHeight: CGFloat { min(200, max(148, panelSize.height - 320)) }
 
   private var recentItems: [EmojiItem] {
     recent.compactMap { sym in EmojiCatalog.categories.lazy.flatMap(\.items).first { $0.emoji == sym } }
@@ -124,19 +136,24 @@ struct EmojiPickerView: View {
   var body: some View {
     VStack(spacing: 8) {
       searchBar
+      if isReactMode { quickRow }
       ScrollViewReader { proxy in
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 10) {
             ForEach(sections) { section in
               VStack(alignment: .leading, spacing: 4) {
-                Text(section.label)
-                  .font(.system(size: 11, weight: .semibold))
-                  .foregroundStyle(Color(nsColor: PanelPalette.secondary))
-                  .padding(.leading, 4)
+                if !section.items.isEmpty || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                  Text(section.label)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: PanelPalette.secondary))
+                    .padding(.leading, 4)
+                }
                 if section.items.isEmpty {
-                  Text("没有找到「\(query)」相关的表情")
-                    .font(.caption).foregroundStyle(Color(nsColor: PanelPalette.secondary))
-                    .padding(6)
+                  EmptyStateView(kind: .noResults, size: .row, icon: "search",
+                                 title: "没有找到「\(query)」", description: "",
+                                 primaryTitle: "清空搜索") { query = "" }
+                    .padding(.horizontal, 4)
+                    .frame(maxWidth: .infinity, minHeight: 112, alignment: .center)
                 } else {
                   LazyVGrid(columns: columns, spacing: 2) {
                     ForEach(Array(section.items.enumerated()), id: \.element.id) { idx, item in
@@ -151,7 +168,7 @@ struct EmojiPickerView: View {
           }
           .padding(2)
         }
-        .frame(maxHeight: 200)
+        .frame(minHeight: 112, maxHeight: gridMaxHeight)
         .focusable()
         .focusEffectDisabled()
         .focused($gridFocus)
@@ -167,7 +184,7 @@ struct EmojiPickerView: View {
         .onChange(of: query) { _, _ in
           highlighted = 0
           hovered = flatItems.first
-          activeTab = query.isEmpty ? "smileys" : "results"
+          activeTab = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "smileys" : "results"
         }
         .onChange(of: activeTab) { _, tab in
           if sections.contains(where: { $0.id == tab }) {
@@ -181,27 +198,49 @@ struct EmojiPickerView: View {
       Divider().overlay(Color(nsColor: PanelPalette.hairline))
       categoryBar
 
-      HStack(spacing: 8) {
-        Text((hovered ?? flatItems.first)?.emoji ?? "😊").font(.system(size: 20))
-        Text((hovered ?? flatItems.first)?.name ?? "选择一个表情插入到输入框")
-          .font(.caption).foregroundStyle(Color(nsColor: PanelPalette.secondary)).lineLimit(1)
-        Spacer(minLength: 0)
+      if let current = hovered ?? flatItems.first {
+        HStack(spacing: 8) {
+          Text(current.emoji).font(.system(size: 19))
+          Text(isReactMode ? "回应此表情" : "插入此表情")
+            .font(.caption).foregroundStyle(Color(nsColor: PanelPalette.secondary)).lineLimit(1)
+          Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10).frame(height: 28)
+        .background(field, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(isReactMode ? "回应此表情" : "插入此表情")，\(current.name)")
       }
-      .padding(.horizontal, 10).frame(height: 28)
-      .background(field, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
     .padding(10)
-    .frame(width: 296)
+    .frame(width: width)
     .background(background)
     .preferredColorScheme(.light)
     .environment(\.colorScheme, .light)
     .onAppear { searchFocus = true; hovered = flatItems.first }
   }
 
+  private var quickRow: some View {
+    HStack(spacing: 4) {
+      ForEach(quickReactions, id: \.self) { symbol in
+        Button { choose(symbol) } label: {
+          Text(symbol).font(.system(size: 18))
+            .frame(maxWidth: .infinity).frame(height: 32)
+            .background(Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(QuickReactionButtonStyle(fill: accentFill, border: accent))
+        .accessibilityLabel("快捷回应 \(symbol)")
+        .help("回应 \(symbol)")
+      }
+    }
+    .padding(3)
+    .background(field, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+  }
+
   private var searchBar: some View {
     HStack(spacing: 6) {
-      Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(Color(nsColor: PanelPalette.secondary))
-      TextField("搜索表情…", text: $query)
+      KubaiIcon("search", size: 13, tint: Color(nsColor: PanelPalette.secondary))
+      TextField(isReactMode ? "回应这条消息：搜索表情…" : "插入到输入框：搜索表情…", text: $query)
         .textFieldStyle(.plain).font(.system(size: 12))
         .foregroundStyle(Color(nsColor: PanelPalette.ink))
         .focused($searchFocus)
@@ -209,16 +248,19 @@ struct EmojiPickerView: View {
           if let first = flatItems.first { choose(first.emoji) }
         }
         .onKeyPress(.downArrow) {
-          searchFocus = false; gridFocus = true; highlighted = min(highlighted, max(0, flatItems.count - 1))
+          searchFocus = false; gridFocus = true
+          highlighted = min(highlighted, max(0, flatItems.count - 1))
           return .handled
         }
       if !query.isEmpty {
         Button { query = "" } label: {
-          Image(systemName: "xmark.circle.fill").foregroundStyle(Color(nsColor: PanelPalette.secondary))
-        }.buttonStyle(.plain).accessibilityLabel("清空搜索")
+          KubaiIcon("x", size: 12, tint: Color(nsColor: PanelPalette.secondary))
+            .frame(width: 24, height: 24).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityLabel("清空搜索")
       }
     }
-    .padding(.horizontal, 8).frame(height: 30)
+    .padding(.leading, 8).padding(.trailing, query.isEmpty ? 8 : 2).frame(height: 32)
     .background(field, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color(nsColor: PanelPalette.fieldEdge), lineWidth: 1))
   }
@@ -241,7 +283,7 @@ struct EmojiPickerView: View {
     .onHover { inside in
       if inside { hovered = item; highlighted = index }
     }
-    .accessibilityLabel(item.name)
+    .accessibilityLabel("\(isReactMode ? "回应" : "插入")表情 \(item.name)")
   }
 
   private var categoryBar: some View {
@@ -259,6 +301,7 @@ struct EmojiPickerView: View {
           }
         }
         .buttonStyle(.plain)
+        .frame(minHeight: 24)
         .help(cat.label)
         .accessibilityLabel(cat.label)
       }
@@ -277,6 +320,20 @@ struct EmojiPickerView: View {
     if next.count > 16 { next = Array(next.prefix(16)) }
     recent = next
     UserDefaults.standard.set(next, forKey: recentKey)
-    onPick(emoji)
+    if let onReact { onReact(emoji) } else { onPick(emoji) }
+  }
+}
+
+private struct QuickReactionButtonStyle: ButtonStyle {
+  let fill: Color, border: Color
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .background(configuration.isPressed ? fill : Color.clear,
+                  in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .stroke(configuration.isPressed ? border : Color.clear, lineWidth: 1))
+      .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
+      .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
   }
 }

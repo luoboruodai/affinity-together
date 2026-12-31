@@ -223,10 +223,17 @@ func TestR1ChipEmptyAndBubbleWidthConsistency(t *testing.T) {
 	if !(strings.Index(rBody, "if len(reactions) == 0") < strings.Index(rBody, `texts = append(texts, "+")`)) {
 		t.Fatal("reactionChipTextsAndWidths must return empty before appending ghost chip")
 	}
-	if !strings.Contains(s, "chipRows = p.reactionChipRows(dc, e, chipAvail)") ||
+	if !strings.Contains(s, "chipRows = p.reactionChipRows(dc, e, chipAvail, true)") ||
 		!strings.Contains(s, "chipAvail := chatChipAvailWidth(bubble.L, bubble.R)") ||
-		!strings.Contains(s, "p.drawReactionChips(dc, e, bubble.L, cf.chipsY+offset, bubble.R, own)") {
+		!strings.Contains(s, "p.chatReactionTargets(dc, e, cf, r, offset)") {
 		t.Fatal("chatRowLayout measurement and draw must share exact bubble-width chip bounds")
+	}
+	// Behavioral parity: strip Bottom from chipStripBoxes equals measured chip block bottom.
+	widths := []int32{48, 54, 42, 60}
+	chipRows := wrapChipRows(widths, 120, 6)
+	strip := chipStripBoxes(widths, 4, 10, 70, 130, 22, 4, 6, false)
+	if strip.Bottom != chipBlockBottom(70, chipRows, 22, 4) || strip.Rows != chipRows || strip.HasGhost {
+		t.Fatalf("chipStripBoxes bottom/rows diverge from measurement: strip=%+v rows=%d", strip, chipRows)
 	}
 }
 

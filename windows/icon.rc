@@ -1,0 +1,4 @@
+// Embedded Win32 application icon group for Together.exe.
+// Regenerate after changing assets/icon.ico (run from this directory):
+//   x86_64-w64-mingw32-windres -O coff --target=x86_64-w64-mingw32 icon.rc -o icon_windows_amd64.syso
+1 ICON "assets/icon.ico"

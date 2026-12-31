@@ -6,8 +6,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline";
 import http from "node:http";
 import https from "node:https";
+
+// Hang watchdog only, NOT a latency budget: under heavy machine load (load averages in
+// the hundreds) process IPC and timer callbacks can stall for many seconds while the
+// cancellation semantics below still hold. These tests assert causal ordering and
+// protocol state, never wall-clock completion thresholds.
+function withWatchdog(promise, label, ms = 30_000) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error(`Watchdog timeout waiting for ${label}`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function until(predicate, label, ms = 30_000) {
+  const end = Date.now() + ms;
+  while (!predicate()) {
+    if (Date.now() > end) throw Error(`Watchdog timeout waiting for ${label}`);
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
 import { serveRelay } from "../relay/server.mjs";
 import { Session } from "../core/client.mjs";
 import { decodeInvite, relayURL } from "../core/room.mjs";
@@ -28,28 +51,104 @@ async function setup(t, options = {}) {
   const certPath = join(directory, "cert.pem"), keyPath = join(directory, "key.pem");
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
     "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", keyPath, "-out", certPath], { stdio: "ignore" });
-  let backend, delay = 0, offline = false, dropReply = false;
-  const requests = [], timers = new Set();
+  let backend, delay = 0, offline = false, dropReply = false, forwardCount = 0, nextGate = null;
+  const allGates = [];
+  const requests = [], timers = new Set(), activeResponses = new Set(), proxyListeners = new Set();
+  const notifyProxy = () => { for (const listener of [...proxyListeners]) listener(); };
+  const proxySnapshot = () => ({
+    requests, forwards: forwardCount, pendingTimers: timers.size, activeResponses: activeResponses.size,
+    heldCount: allGates.reduce((sum, gate) => sum + gate.held.length, 0),
+  });
+  async function waitForProxy(predicate) {
+    while (!predicate(proxySnapshot())) {
+      await new Promise(resolve => {
+        const done = () => { proxyListeners.delete(done); resolve(); };
+        proxyListeners.add(done);
+      });
+    }
+  }
+  const whenProxyIdle = () => waitForProxy(s => s.pendingTimers === 0 && s.activeResponses === 0 && s.heldCount === 0);
+  // Arm a manual response gate for the next single proxy request. Its upstream response
+  // is forwarded to the real backend and held here (never auto-released by a timer).
+  function armGate() {
+    const gate = { released: false, held: [], forwarded: 0, upstreamReady: 0, closedWhileHeld: 0 };
+    allGates.push(gate);
+    nextGate = gate;
+    return gate;
+  }
+  // Manual release: tolerates already-closed downstream sockets and never throws.
+  function releaseGate(gate) {
+    if (!gate || gate.released) return;
+    gate.released = true;
+    if (nextGate === gate) nextGate = null;
+    for (const item of gate.held.splice(0)) {
+      try {
+        if (!item.res.destroyed && item.res.writable) {
+          item.released = true;
+          item.res.writeHead(item.response.statusCode, item.response.headers);
+          item.response.pipe(item.res);
+          continue;
+        }
+      } catch {}
+      try { item.response.destroy(); } catch {}
+    }
+    notifyProxy();
+  }
   const proxy = https.createServer({ cert: await readFile(certPath), key: await readFile(keyPath) }, (req, res) => {
     requests.push({ method: req.method, url: req.url, encrypted: req.socket.encrypted });
+    const requestGate = nextGate;
+    nextGate = null;
+    activeResponses.add(res);
+    res.once("close", () => {
+      activeResponses.delete(res);
+      clearTimeout(timer);
+      timers.delete(timer);
+      notifyProxy();
+    });
     const forward = () => {
       if (offline) { res.destroy(); return; }
+      forwardCount++;
       const out = http.request({ hostname: "127.0.0.1", port: backend.server.address().port,
         method: req.method, path: req.url, headers: req.headers }, response => {
         if (dropReply) { dropReply = false; response.resume(); res.destroy(); return; }
-        res.writeHead(response.statusCode, response.headers); response.pipe(res);
+        if (requestGate && !requestGate.released) {
+          requestGate.forwarded++;
+          requestGate.upstreamReady++;
+          const item = { res, response, released: false };
+          requestGate.held.push(item);
+          res.once("close", () => {
+            const idx = requestGate.held.indexOf(item);
+            if (idx >= 0) requestGate.held.splice(idx, 1);
+            if (!item.released && !requestGate.released) {
+              // Downstream socket closed by the client while the gate was still shut.
+              requestGate.closedWhileHeld++;
+              try { response.destroy(); } catch {}
+            }
+            notifyProxy();
+          });
+          notifyProxy();
+          return;
+        }
+        try { res.writeHead(response.statusCode, response.headers); response.pipe(res); }
+        catch { try { response.destroy(); } catch {} }
       });
-      out.on("error", () => res.destroy()); req.pipe(out);
+      out.on("error", () => { try { if (!res.destroyed) res.destroy(); } catch {} });
+      req.pipe(out);
     };
+    let timer = null;
     if (delay) {
-      const timer = setTimeout(() => { timers.delete(timer); forward(); }, delay); timers.add(timer);
-      res.once("close", () => { clearTimeout(timer); timers.delete(timer); });
+      timer = setTimeout(() => { timers.delete(timer); notifyProxy(); forward(); }, delay); timers.add(timer);
     } else forward();
+    notifyProxy();
   });
   proxy.listen(0, "127.0.0.1"); await once(proxy, "listening");
   const url = `https://localhost:${proxy.address().port}/collaboration`;
   backend = await serveRelay({ publicURL: url, ...options });
-  t.after(() => { for (const timer of timers) clearTimeout(timer); backend.close(); proxy.closeAllConnections(); proxy.close(); });
+  t.after(() => {
+    for (const gate of allGates) releaseGate(gate);
+    for (const timer of timers) clearTimeout(timer);
+    backend.close(); proxy.closeAllConnections(); proxy.close();
+  });
   const source = `
     import { createServer, Server } from 'node:net';
     import { Session } from ${JSON.stringify(new URL("../core/client.mjs", import.meta.url).href)};
@@ -57,7 +156,8 @@ async function setup(t, options = {}) {
     const fixture = ${fixture.toString()};
     const events = [], host = fixture(), session = new Session(host, event => events.push(event));
     const {readFile,writeFile}=await import('node:fs/promises');
-    session.scheduleHost = () => {}; session.schedulePresence = () => {};
+    const scheduled = { host: 0, presence: 0 };
+    session.scheduleHost = () => { scheduled.host++; }; session.schedulePresence = () => { scheduled.presence++; };
     process.on('message', async ({ id, op, data }) => {
       try {
         let result;
@@ -81,7 +181,8 @@ async function setup(t, options = {}) {
         else if (op === 'resume') { session.paused = data || 'test pause'; await session.resume(); }
         else if (op === 'presence') Session.prototype.schedulePresence.call(session);
         else if (op === 'state') { session.publish(); result = { events, doc:host.doc, token:session.invite,
-          roomClosed:session.roomClosed, status:session.status, paused:session.paused, entries:session.entries }; }
+          roomClosed:session.roomClosed, status:session.status, paused:session.paused, entries:session.entries,
+          scheduled: { ...scheduled }, hasKey: Boolean(session.key) }; }
         process.send({id,ok:true,result});
       } catch(error) { process.send({id,ok:false,error:error.message,code:error.code,field:error.field}); }
     });
@@ -104,7 +205,8 @@ async function setup(t, options = {}) {
       const id = ++sequence; pending.set(id, { resolve, reject }); child.send({ id, op, data });
     }); } };
   }
-  return { client, url, backend, requests, setDelay(value) { delay = value; }, setOffline(value) { offline = value; }, dropNextReply() { dropReply = true; } };
+  return { client, url, backend, requests, waitForProxy, whenProxyIdle, armGate, releaseGate,
+    setDelay(value) { delay = value; }, setOffline(value) { offline = value; }, dropNextReply() { dropReply = true; } };
 }
 
 async function pair(t, options) {
@@ -142,7 +244,7 @@ test("two outgoing-only processes use HTTPS relay for baseline, edits, concurren
 });
 
 test("relay handles slow/disconnected clients, idempotent retry, conflict, recovery and cancellation", async t => {
-  const { a, b, setDelay, setOffline, dropNextReply, client, url, token } = await pair(t);
+  const { a, b, setDelay, setOffline, dropNextReply, client, url, token, waitForProxy, whenProxyIdle, armGate, releaseGate, requests } = await pair(t);
   setDelay(950);
   const slow = client(); const started = Date.now();
   await slow.send("start", { mode: "join", name: "Slow", token });
@@ -159,13 +261,40 @@ test("relay handles slow/disconnected clients, idempotent retry, conflict, recov
   await Promise.all([a.send("mutate", { x: 100 }), b.send("mutate", { x: 200 })]);
   await a.send("step"); await assert.rejects(b.send("step"), /同一属性/);
   await assert.rejects(b.send("resume"), /同一属性/); assert.ok((await b.send("state")).paused);
-  setDelay(1300); const cancelled = client();
+  setDelay(0);
+  const cancelled = client();
+  const gate = armGate();
+  t.after(() => releaseGate(gate)); // cleanup fallback if an assertion fails before manual release
   const pending = cancelled.send("start", { mode: "create", name: "Cancelled", transport: "relay", relayURL: url });
-  await new Promise(resolve => setTimeout(resolve, 120)); const cancelAt = Date.now(); await cancelled.send("cancel");
-  await assert.rejects(pending, error => error.code === "CANCELLED");
-  assert.ok(Date.now() - cancelAt < 400); assert.equal((await cancelled.send("state")).events.some(event => event.type === "joined"), false);
-  setDelay(0); await a.send("close");
-  t.diagnostic(`950 ms injected TLS proxy delay; cancellation completed in ${Date.now() - cancelAt} ms (including state check/host close)`);
+  const cancelledRejection = assert.rejects(pending, error => error.code === "CANCELLED");
+  // Deterministic sync point: the create request WAS forwarded to the backend and the
+  // backend's response has already arrived at the proxy, held back by the closed manual gate.
+  await withWatchdog(waitForProxy(() => gate.forwarded === 1 && gate.upstreamReady === 1 && gate.held.length === 1), "gated create response held at proxy");
+  const requestsBeforeCancel = requests.length;
+  // Both the IPC cancel ack and the start promise's CANCELLED rejection must happen.
+  await withWatchdog(cancelled.send("cancel"), "IPC cancel ack");
+  await withWatchdog(cancelledRejection, "start promise CANCELLED rejection");
+  // While the gate is STILL closed (response never released), the client must abort the
+  // in-flight response/socket itself: proxy downstream responses close and in-flight count drops to 0.
+  // If the client merely ignored a late response instead of aborting, held.length stays 1 and this watchdog fires.
+  await withWatchdog(waitForProxy(s => gate.held.length === 0 && s.heldCount === 0 && s.activeResponses === 0), "in-flight response closed while gate still closed");
+  assert.equal(gate.released, false, "gate was never released before client aborted the response");
+  assert.equal(gate.closedWhileHeld, 1, "proxy observed downstream close event while response gate was still closed");
+  assert.equal(requests.length, requestsBeforeCancel, "no new proxy requests during cancellation of gated response");
+  // Now release the gate manually (tolerating broken sockets), wait for proxy idle,
+  // and verify session state and no follow-up scheduling/network chatter.
+  releaseGate(gate);
+  await withWatchdog(whenProxyIdle(), "proxy idle after gate release");
+  const stateAfterCancel = await cancelled.send("state");
+  assert.equal(stateAfterCancel.events.some(event => event.type === "joined"), false);
+  assert.equal(stateAfterCancel.hasKey, false);
+  assert.deepEqual(stateAfterCancel.scheduled, { host: 0, presence: 0 });
+  const requestCountAtIdle = requests.length;
+  await new Promise(resolve => setTimeout(resolve, 100)); await whenProxyIdle();
+  assert.equal(requests.length, requestCountAtIdle, "no follow-up join/presence HTTPS requests after cancellation settled");
+  assert.deepEqual((await cancelled.send("state")).scheduled, { host: 0, presence: 0 });
+  await a.send("close");
+  t.diagnostic(`950 ms slow join; manual response gate proved client abort before release (closedWhileHeld=${gate.closedWhileHeld}, forwards=${gate.forwarded}); ${requests.length} total proxy requests`);
 });
 
 test("relay owner heartbeat expires even while guests stay active; no endpoint is invented", async t => {
@@ -205,12 +334,27 @@ test("resume completes only after a real host check and slow host operations emi
 test("stdio cancellation bypasses a queued start without contacting Affinity", async t => {
   const child = spawn(process.execPath, [fileURLToPath(new URL("../core/main.mjs", import.meta.url))], { stdio: ["pipe", "pipe", "pipe"] });
   t.after(() => child.kill());
-  let output = ""; child.stdout.on("data", chunk => output += chunk);
-  const started = Date.now(); child.stdin.write(JSON.stringify({ op: "start", mode: "create", name: "Cancelled" }) + "\n" + JSON.stringify({ op: "cancel" }) + "\n");
-  const end = Date.now() + 1500;
-  while (!output.includes('"cancelled"')) { if (Date.now() > end) assert.fail(output); await new Promise(resolve => setTimeout(resolve, 10)); }
-  assert.ok(Date.now() - started < 1500); assert.equal(output.includes('"joined"'), false);
+  const exited = once(child, "exit");
+  const messages = [];
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const drained = (async () => {
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      try { messages.push(JSON.parse(line)); } catch { messages.push({ type: "unparsed", raw: line }); }
+    }
+  })();
+  // Synchronization points: helper reports ready, cancel ack is emitted, then closing
+  // stdin drains main.mjs's command queue and exits cleanly. No wall-clock budget.
+  await withWatchdog(until(() => messages.some(m => m.type === "ready"), "stdio ready ack"), "stdio ready NDJSON");
+  child.stdin.write(JSON.stringify({ op: "start", mode: "create", name: "Cancelled" }) + "\n" + JSON.stringify({ op: "cancel" }) + "\n");
+  await withWatchdog(until(() => messages.some(m => m.type === "cancelled" && m.operation === "start"), "stdio cancelled ack"), "stdio cancelled NDJSON");
   child.stdin.end();
+  const [code, signal] = await withWatchdog(exited, "stdio process exit after queue drained");
+  await withWatchdog(drained, "stdout NDJSON stream drained");
+  assert.equal(signal, null);
+  assert.equal(code, 0);
+  assert.deepEqual(messages.map(m => m.type), ["ready", "cancelled"]);
+  assert.equal(messages.some(m => m.type === "joined"), false);
 });
 
  test("cancelling an unfinished document read returns immediately and cannot join later", async () => {
@@ -218,11 +362,14 @@ test("stdio cancellation bypasses a queued start without contacting Affinity", a
   host.snapshot = () => new Promise(resolve => { finish = resolve; });
   const session = new Session(host, event => events.push(event));
   const start = session.start({ mode: "create", name: "Waiting" });
-  const at = Date.now(); session.cancel();
-  await assert.rejects(start, error => error.code === "CANCELLED");
-  assert.ok(Date.now() - at < 100);
-  finish(structuredClone(host.doc)); await new Promise(resolve => setImmediate(resolve));
-  assert.equal(session.relay, undefined); assert.equal(events.some(event => event.type === "joined"), false);
+  session.cancel();
+  await withWatchdog(assert.rejects(start, error => error.code === "CANCELLED"), "start rejects CANCELLED while snapshot pending");
+  // Resolving the original snapshot after cancellation must not resume joining.
+  finish(structuredClone(host.doc));
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(session.relay, undefined); assert.equal(session.key, undefined);
+  assert.equal(events.some(event => event.type === "joined"), false);
 });
 
  test("slow Affinity writes emit one paired phase without flashing every normal sync", async () => {

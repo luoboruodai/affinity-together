@@ -3,6 +3,7 @@ import { call, decodeInvite, serve, relayURL } from "./room.mjs";
 
 import { isRoomCode } from "./document-protocol.mjs";
 import { exportCopy, uploadCopy, receiveCopy } from "./documents.mjs";
+import { isValidReactionEmoji } from "./room-state.mjs";
 
 export class Session {
   constructor(host, emit) {
@@ -552,10 +553,58 @@ export class Session {
       this.unsent ??= new Map();
       if (!this.unsent.has(requestId)) this.unsent.set(requestId, packet);
     }
-    const result = await this.request(requestId ? this.unsent.get(requestId) : packet);
-    this.unsent?.delete(requestId);
+    const sentPacket = requestId ? this.unsent.get(requestId) : packet;
+    let result;
+    try {
+      result = await this.request(sentPacket);
+      if (requestId && this.unsent?.get(requestId) === sentPacket) this.unsent.delete(requestId);
+    } catch (error) {
+      result = await this.reactionFallbackResult(sentPacket, error);
+    }
     this.accept(result);
     this.publish();
+  }
+
+  // Adjacent reaction fallback helper for legacy servers whitelisting only 5 emojis.
+  // Judges by the actual packet kind sent (never re-fallbacks an already-chat retry),
+  // and never catches accept/publish failures because those run outside the catch above.
+  async reactionFallbackResult(sentPacket, error) {
+    const text = typeof sentPacket?.text === "string" ? sentPacket.text.trim() : "";
+    const requestId = sentPacket?.requestId;
+    const explicitReject = error && !error.transient &&
+      error.code !== "NETWORK_UNREACHABLE" && error.code !== "CANCELLED" &&
+      !this.abort.signal.aborted && /消息无效/.test(error.message || "");
+    if (sentPacket?.kind !== "reaction" || !explicitReject || !isValidReactionEmoji(text) ||
+        ["👍", "❤️", "🎉", "👀", "✅"].includes(text)) throw error;
+
+    this.reactionFallbacks ??= new Map();
+    if (requestId && this.reactionFallbacks.has(requestId))
+      return this.reactionFallbacks.get(requestId);
+
+    let fallbackRequestId;
+    if (typeof requestId === "string" && requestId) {
+      let h = 0x811c9dc5;
+      for (let i = 0; i < requestId.length; i++) {
+        h ^= requestId.charCodeAt(i);
+        h = Math.imul(h, 0x01000193) >>> 0;
+      }
+      fallbackRequestId = `${requestId.slice(0, 56)}:fb:${h.toString(36)}`.slice(0, 80);
+    } else {
+      fallbackRequestId = `fb:${globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2)}`;
+    }
+    const { anchor, ...rest } = sentPacket;
+    const fallbackPacket = { ...rest, kind: "chat", text, requestId: fallbackRequestId };
+    const inflight = (async () => {
+      if (requestId) this.unsent?.set(requestId, fallbackPacket);
+      const r = await this.request(fallbackPacket);
+      if (requestId && this.unsent?.get(requestId) === fallbackPacket) this.unsent.delete(requestId);
+      return r;
+    })();
+    if (requestId) {
+      this.reactionFallbacks.set(requestId, inflight);
+      try { return await inflight; } finally { this.reactionFallbacks.delete(requestId); }
+    }
+    return inflight;
   }
 
   async resume() {

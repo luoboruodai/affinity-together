@@ -323,65 +323,47 @@ struct RoomEntryAction: View {
   let joining: Bool
   let allowed: Bool
   let start: () -> Void
-  @Environment(\.accessibilityReduceMotion) private var reduced
   @State private var phase = 0
   @State private var showStartup = false
   private var transferFraction: Double? {
-    guard model.transferTotal > 0 else { return nil }
-    return min(1, max(0, Double(model.transferLoaded) / Double(model.transferTotal)))
-  }
-  private func byteLabel(_ bytes: Int) -> String {
-    if bytes >= 1024 * 1024 { return String(format: "%.1f MB", Double(bytes) / 1048576.0) }
-    if bytes >= 1024 { return "\(bytes / 1024) KB" }
-    return "\(bytes) B"
+    StatusProgress.fraction(loaded: model.transferLoaded, total: model.transferTotal)
   }
   var body: some View {
-    let hasProgress = model.busy && phase >= 1 && transferFraction != nil
     VStack(spacing: 8) {
       let entryEnabled = allowed && model.ready && !model.busy
-      Button(action: start) {
-        Text(joining ? "加入房间" : "创建房间").font(.system(size: 13, weight: .semibold)).lineLimit(1)
-          .foregroundStyle(entryEnabled ? Color(nsColor: PanelPalette.ink) : Color(nsColor: PanelPalette.secondary))
-          .frame(maxWidth: .infinity).frame(height: 38)
-          .background(Capsule().fill(entryEnabled ? Color(nsColor: PanelPalette.accentFill) : Color(nsColor: PanelPalette.raised)))
-          .overlay(Capsule().strokeBorder(entryEnabled ? Color.clear : Color(nsColor: PanelPalette.hairline)))
-          .overlay(alignment: .trailing) {
-            if model.busy && phase == 1 && !hasProgress {
-              if reduced { Image(systemName: "hourglass").padding(.trailing, 12) }
-              else { ProgressView().controlSize(.small).tint(Color(nsColor: PanelPalette.ink)).padding(.trailing, 12) }
+      if model.busy {
+        StatusProgressCapsule(
+          title: model.stage.isEmpty ? "正在准备房间" : model.stage,
+          fraction: transferFraction,
+          percentText: StatusProgress.percentText(transferFraction),
+          etaText: transferFraction != nil ? StatusProgress.etaText(model.transferETA) : "",
+          height: 38, cancel: { model.cancelStart() })
+      } else {
+        Button(action: start) {
+          Text(joining ? "加入房间" : "创建房间")
+            .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+            .foregroundStyle(entryEnabled ? Color(nsColor: PanelPalette.ink) : Color(nsColor: PanelPalette.secondary))
+            .frame(maxWidth: .infinity).frame(height: 38)
+            .background(Capsule().fill(entryEnabled ? Color(nsColor: PanelPalette.accentFill) : Color(nsColor: PanelPalette.raised)))
+            .overlay(Capsule().strokeBorder(entryEnabled ? Color.clear : Color(nsColor: PanelPalette.hairline)))
+            .overlay(alignment: .trailing) {
+              KubaiIcon("arrow-up", size: 13,
+                        tint: entryEnabled ? Color(nsColor: PanelPalette.ink) : Color(nsColor: PanelPalette.secondary))
+                .padding(.trailing, 14)
             }
-          }
-      }.buttonStyle(QuietPressStyle(scale: 0.98))
-        .disabled(!entryEnabled)
-        .accessibilityValue(model.busy ? "正在处理" : "")
-      VStack(alignment: .leading, spacing: 4) {
-        HStack(spacing: 8) {
-          if model.busy {
-            if let frac = transferFraction, phase >= 1 {
-              let pct = Int((frac * 100).rounded())
-              let etaText = model.transferETA.map { "约 \($0) 秒" } ?? "正在估算…"
-              Text("\(model.stage) \(pct)%  (\(byteLabel(model.transferLoaded))/\(byteLabel(model.transferTotal)) · \(etaText))")
-                .font(.caption).monospacedDigit().lineLimit(2).foregroundStyle(Color(nsColor: PanelPalette.secondary))
-            } else if phase >= 2 {
-              Text(model.stage + (phase == 3 ? "，耗时较长，仍可取消" : "")).font(.caption).lineLimit(2)
-                .foregroundStyle(Color(nsColor: PanelPalette.secondary))
-            }
-            Spacer(minLength: 0)
-            Button("取消") { model.cancelStart() }.buttonStyle(.plain)
-          } else if showStartup && !model.ready && model.error.isEmpty {
-            Text("正在启动本地协作服务").font(.caption).foregroundStyle(Color(nsColor: PanelPalette.secondary))
-          }
-        }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
-        if let frac = transferFraction, hasProgress {
-          GeometryReader { geo in
-            ZStack(alignment: .leading) {
-              Capsule().fill(Color(nsColor: PanelPalette.raised))
-              Capsule().fill(Color(nsColor: PanelPalette.accentFill)).frame(width: max(4, geo.size.width * frac))
-                .overlay(Capsule().strokeBorder(Color(nsColor: PanelPalette.hairline)))
-            }
-          }.frame(height: 4).animation(reduced ? nil : .easeOut(duration: 0.16), value: frac)
-        }
-      }.frame(minHeight: 36, alignment: .topLeading)
+        }.buttonStyle(QuietPressStyle(scale: 0.98))
+          .disabled(!entryEnabled)
+      }
+      if model.busy && phase >= 2 && transferFraction == nil {
+        Text(phase >= 3 ? "网络较慢，可点上方「取消」中止后重试" : model.stage)
+          .font(.caption).lineLimit(1).truncationMode(.tail)
+          .foregroundStyle(Color(nsColor: PanelPalette.secondary))
+          .frame(maxWidth: .infinity, alignment: .leading)
+      } else if !model.busy && showStartup && !model.ready && model.error.isEmpty {
+        Text("正在启动本地协作服务…")
+          .font(.caption).foregroundStyle(Color(nsColor: PanelPalette.secondary))
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
     }
     .task(id: model.busy) {
       phase = 0

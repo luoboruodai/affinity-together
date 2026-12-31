@@ -12,8 +12,7 @@ import (
 	"unicode"
 )
 
-// Pure emoji picker + panel status model. Kept free of _windows suffix and Win32
-// types so `go test ./windows` runs directly on the host OS.
+// Pure cross-platform model shared by emoji picker and panel (no Win32 types).
 
 type emojiItem struct {
 	Emoji string
@@ -456,18 +455,41 @@ func shouldDialogFilterMessage(msgRoot, panelHwnd uintptr) bool {
 	return panelHwnd != 0 && msgRoot == panelHwnd
 }
 
-func emojiPreviewText(items []emojiEntry, selected int) string {
-	if len(items) == 0 {
-		return "无匹配表情，换个关键词试试"
+func emojiQuickBarVisible(mode string) bool {
+	return normalizeEmojiPickerMode(mode) == "react"
+}
+
+func emojiModeBannerText(mode string) string {
+	if emojiQuickBarVisible(mode) {
+		return ""
 	}
-	if selected < 0 || selected >= len(items) {
-		return "方向键选择 · Enter 插入 · Esc 关闭"
+	return "插入到输入框 · 点击表情或按 Enter"
+}
+
+func emojiSearchHint(mode string) string {
+	if emojiQuickBarVisible(mode) {
+		return "搜索表情 · 回应这条消息…"
 	}
-	e := items[selected]
-	if e.Name != "" {
-		return e.Emoji + "  " + e.Name
+	return "搜索表情 · 插入到输入框…"
+}
+
+// emojiPickerPreviewHint returns the Chinese action label for a valid selected item.
+// With no results (or out-of-range selection) the preview block is completely hidden.
+func emojiPickerPreviewHint(mode string, items []emojiEntry, selected int) (string, bool) {
+	if len(items) == 0 || selected < 0 || selected >= len(items) {
+		return "", false
 	}
-	return e.Emoji
+	if normalizeEmojiPickerMode(mode) == "react" {
+		return "回应此表情", true
+	}
+	return "插入此表情", true
+}
+
+func emojiQuickAtMode(mode string, x, y int32, bar emojiRect, count int) int {
+	if !emojiQuickBarVisible(mode) {
+		return -1
+	}
+	return emojiQuickAt(x, y, bar, count)
 }
 
 // ---- Panel status & version pure model ----
@@ -556,7 +578,7 @@ func detectHotboxCopyFolder(exePath string, stat func(string) (os.FileInfo, erro
 	return ""
 }
 
-// ---- Chat / comment Taste pure model (graphite + sage, F15/F16 safe) ----
+// Chat and comment pure layout/color model.
 
 type tasteRect struct{ L, T, R, B int32 }
 
@@ -620,11 +642,11 @@ var (
 	cOnline     = colorFromSRGB(0x3E8E62)
 )
 
-// Low-saturation pastel avatar halo rings (mint, cream yellow, lavender, peach).
+// Low-saturation warm avatar halo rings (mint, cream yellow, warm apricot, peach; no purple).
 var pastelAvatarRings = []uint32{
 	colorFromSRGB(0xDDF2E1),
 	colorFromSRGB(0xF4ECC8),
-	colorFromSRGB(0xE9E1F8),
+	colorFromSRGB(0xF4E3CE),
 	colorFromSRGB(0xF6E0D4),
 }
 
@@ -676,10 +698,9 @@ func sameAuthorGroup(prev, cur map[string]any) bool {
 	return k != "" && k != "event" && k == mapText(prev, "kind")
 }
 
-// chatRowGapLogical: 3pt inside same-author group, 12pt across authors.
 func chatRowGapLogical(sameGroup bool) int32 {
 	if sameGroup {
-		return 3
+		return 4
 	}
 	return 12
 }
@@ -1025,12 +1046,12 @@ type bottomStackRects struct {
 
 func computeBottomStack(w, h int32, tab string, thread, replyTarget int, hasActivity bool, scale func(int32) int32) bottomStackRects {
 	if tab == "activity" {
-		lb := h - scale(36)
-		st := tasteRect{scale(16), lb + scale(6), w - scale(16), lb + scale(26)}
+		lb := h - scale(38)
+		st := tasteRect{scale(12), lb + scale(7), w - scale(12), lb + scale(31)}
 		return bottomStackRects{ListBottom: lb, Status: st}
 	}
-	barTop := h - scale(40)
-	y := barTop - scale(4)
+	barTop := h - scale(48)
+	y := barTop - scale(6)
 	var replyStrip, replyText, replyCancel tasteRect
 	if tab == "comments" && thread == 0 && replyTarget > 0 {
 		replyStrip = tasteRect{scale(16), y - scale(24), w - scale(16), y}
@@ -1042,14 +1063,14 @@ func computeBottomStack(w, h int32, tab string, thread, replyTarget int, hasActi
 		}
 		y = replyStrip.T - scale(4)
 	}
-	status := tasteRect{scale(16), y - scale(24), w - scale(16), y}
+	status := tasteRect{scale(12), y - scale(24), w - scale(12), y}
 	y = status.T - scale(4)
 	var activity tasteRect
 	if hasActivity {
 		activity = tasteRect{scale(16), y - scale(20), w - scale(16), y}
 		y = activity.T - scale(2)
 	}
-	boxes := computeComposerBoxes(w, barTop, scale(32), scale(12), scale(34), scale(48), scale(22), scale(10))
+	boxes := computeComposerBoxes(w, barTop, scale(36), scale(12), scale(36), scale(36), scale(22), scale(12))
 	return bottomStackRects{
 		ListBottom: y, Activity: activity, Status: status,
 		ReplyStrip: replyStrip, ReplyText: replyText, Cancel: replyCancel,
@@ -1063,8 +1084,8 @@ func computeComposerTop(winH int32, tab string, thread, replyTarget int, hasActi
 
 // commentRootFrames shares exact vertical slots between measurement and painting.
 type commentRootFrames struct {
-	Header, Body, Chips, ReplyHit, ReplyAvatar, ReplyText tasteRect
-	Height                                                int32
+	Header, Body, Chips, ReplyHit, ReplyAvatar, ReplyText, ReactBtn tasteRect
+	Height                                                          int32
 }
 
 func computeCommentRootFrames(rowL, rowT, rowW, bodyH, chipRows int32, scale func(int32) int32) commentRootFrames {
@@ -1086,13 +1107,15 @@ func computeCommentRootFrames(rowL, rowT, rowW, bodyH, chipRows int32, scale fun
 	replyH := scale(24)
 	replyHit := tasteRect{rowL, replyTop, rowL + rowW, replyTop + replyH}
 	av := tasteRect{contentL, replyTop + scale(5), contentL + scale(14), replyTop + scale(5) + scale(14)}
-	rt := tasteRect{av.R + scale(6), replyTop, replyHit.R - scale(14), replyTop + replyH}
+	// Always-visible reaction entry on the right of the inline reply strip.
+	reactBtn := tasteRect{replyHit.R - scale(46), replyTop + scale(2), replyHit.R - scale(16), replyTop + replyH - scale(2)}
+	rt := tasteRect{av.R + scale(6), replyTop, reactBtn.L - scale(8), replyTop + replyH}
 	if rt.R < rt.L {
 		rt.R = rt.L
 	}
 	return commentRootFrames{
 		Header: header, Body: body, Chips: chips, ReplyHit: replyHit,
-		ReplyAvatar: av, ReplyText: rt,
+		ReplyAvatar: av, ReplyText: rt, ReactBtn: reactBtn,
 		Height: replyHit.B - rowT + scale(2),
 	}
 }
@@ -1101,15 +1124,252 @@ func pointInTasteRect(x, y int32, r tasteRect) bool {
 	return x >= r.L && x < r.R && y >= r.T && y < r.B
 }
 
-// classifyCommentRootClick returns "reply", "react", or "body" for a click in a row.
-func classifyCommentRootClick(x, y int32, f commentRootFrames) string {
-	if pointInTasteRect(x, y, f.ReplyHit) {
-		return "reply"
-	}
-	if chipRowsHeight := f.Chips.B - f.Chips.T; chipRowsHeight > 0 && pointInTasteRect(x, y, f.Chips) {
+func normalizeEmojiPickerMode(mode string) string {
+	if mode == "react" {
 		return "react"
 	}
-	return "body"
+	return "insert"
+}
+
+type emojiPickRoute struct {
+	Action string
+	Emoji  string
+	Target int
+}
+
+func routeEmojiPick(mode, emoji string, targetID int) emojiPickRoute {
+	if strings.TrimSpace(emoji) == "" {
+		return emojiPickRoute{}
+	}
+	if normalizeEmojiPickerMode(mode) == "react" {
+		if targetID <= 0 {
+			// Never degrade an invalid react target into a draft insertion.
+			return emojiPickRoute{}
+		}
+		return emojiPickRoute{Action: "reaction", Emoji: emoji, Target: targetID}
+	}
+	return emojiPickRoute{Action: "insert", Emoji: emoji}
+}
+
+func quickReactionEmojis() []string {
+	return []string{"👍", "❤️", "🎉", "👀", "✅"}
+}
+
+func emojiRectContains(x, y int32, r emojiRect) bool {
+	return x >= r.L && x < r.R && y >= r.T && y < r.B
+}
+
+func emojiQuickAt(x, y int32, bar emojiRect, count int) int {
+	if count <= 0 || !emojiRectContains(x, y, bar) || bar.R <= bar.L {
+		return -1
+	}
+	cellW := (bar.R - bar.L) / int32(count)
+	if cellW <= 0 {
+		return -1
+	}
+	idx := int((x - bar.L) / cellW)
+	if idx < 0 || idx >= count {
+		return -1
+	}
+	return idx
+}
+
+func emojiClearSearchRect(grid emojiRect, scale func(int32) int32) emojiRect {
+	cx := (grid.L + grid.R) / 2
+	half := scale(48)
+	return emojiRect{cx - half, grid.T + scale(126), cx + half, grid.T + scale(154)}
+}
+
+func emojiSearchBadgeRect(grid emojiRect, scale func(int32) int32) emojiRect {
+	cx := (grid.L + grid.R) / 2
+	half := scale(20)
+	return emojiRect{cx - half, grid.T + scale(34), cx + half, grid.T + scale(74)}
+}
+
+func presenceStackMetrics(count int) (avatarSide, haloPad, step, total int32) {
+	avatarSide, haloPad = 22, 2
+	if count <= 0 {
+		return avatarSide, haloPad, 0, 0
+	}
+	if count > 4 {
+		count = 4
+	}
+	step = 19
+	return avatarSide, haloPad, step, int32(count-1)*step + avatarSide + 2*haloPad
+}
+
+// Shared chip strip geometry + hit model. Drawing, row measurement and click
+// routing all consume chipStripBoxes built on chipLayoutPositions so wrapped rows,
+// right-aligned own chips and trailing ghost cells map to identical rects.
+type chipStripLayout struct {
+	Chips    []tasteRect
+	Ghost    tasteRect
+	HasGhost bool
+	Rows     int32
+	Bottom   int32
+}
+
+func chipStripBoxes(widths []int32, chipCount int, originX, originY, maxRight, chipH, rowGap, colGap int32, alignRight bool) chipStripLayout {
+	if chipCount < 0 {
+		chipCount = 0
+	}
+	if chipCount > len(widths) {
+		chipCount = len(widths)
+	}
+	out := chipStripLayout{Chips: []tasteRect{}}
+	if len(widths) == 0 {
+		out.Bottom = originY
+		return out
+	}
+	avail := max(int32(0), maxRight-originX)
+	layoutW := max(int32(1), avail)
+	xs, rows := chipLayoutPositions(widths, layoutW, colGap)
+	rowCount := rows[len(rows)-1] + 1
+	rowEnds := make([]int32, rowCount)
+	for i, w := range widths {
+		end := xs[i] + max(int32(1), w)
+		if end > rowEnds[rows[i]] {
+			rowEnds[rows[i]] = end
+		}
+	}
+	rects := make([]tasteRect, len(widths))
+	for i, w := range widths {
+		cw := max(int32(1), w)
+		x := xs[i]
+		if alignRight {
+			if shift := avail - rowEnds[rows[i]]; shift > 0 {
+				x += shift
+			}
+		}
+		l := originX + x
+		r := min(maxRight, l+cw)
+		if r < l {
+			r = l
+		}
+		t := originY + rows[i]*(chipH+rowGap)
+		rects[i] = tasteRect{l, t, r, t + chipH}
+	}
+	out.Chips = append(out.Chips, rects[:chipCount]...)
+	if chipCount < len(widths) {
+		out.HasGhost = true
+		out.Ghost = rects[chipCount]
+	}
+	out.Rows = rowCount
+	out.Bottom = chipBlockBottom(originY, rowCount, chipH, rowGap)
+	return out
+}
+
+type chatReactionGeom struct {
+	RowL, RowTVisual, RowR int32
+	BubbleTVisual          int32
+	ChipsTopVisual         int32
+	BubbleL, BubbleR       int32
+	Own, Grouped           bool
+}
+
+// chatAddButtonRect places the independent smile entry where it never covers a bubble.
+func chatAddButtonRect(g chatReactionGeom, scale func(int32) int32) tasteRect {
+	if !g.Grouped {
+		return tasteRect{g.RowR - scale(40), g.RowTVisual + scale(1), g.RowR - scale(14), g.RowTVisual + scale(25)}
+	}
+	if g.Own {
+		return tasteRect{g.RowL + scale(4), g.BubbleTVisual + scale(1), g.RowL + scale(30), g.BubbleTVisual + scale(25)}
+	}
+	return tasteRect{g.RowR - scale(30), g.BubbleTVisual + scale(1), g.RowR - scale(4), g.BubbleTVisual + scale(25)}
+}
+
+// splitReactionStripLayout splits raw reactionChipTextsAndWidths output using the true
+// reaction count (never len(rawTexts), which already counts the trailing ghost).
+// Returned texts has chipCount labels; returned widths holds chipCount chip widths plus
+// one trailing ghost width iff includeGhost && chipCount > 0.
+func splitReactionStripLayout(rawTexts []string, rawWidths []int32, chipCount int, includeGhost bool) (int, []string, []int32) {
+	if chipCount < 0 {
+		chipCount = 0
+	}
+	if chipCount > len(rawTexts) {
+		chipCount = len(rawTexts)
+	}
+	if chipCount > len(rawWidths) {
+		chipCount = len(rawWidths)
+	}
+	texts := append([]string(nil), rawTexts[:chipCount]...)
+	widths := append([]int32(nil), rawWidths[:chipCount]...)
+	if includeGhost && chipCount > 0 && chipCount < len(rawWidths) {
+		widths = append(widths, rawWidths[chipCount])
+	}
+	return chipCount, texts, widths
+}
+
+// reactionTargets combines existing chip boxes, optional trailing ghost (full picker)
+// and an optional standalone add button. Exactly one picker entry is active per row.
+type reactionTargets struct {
+	Strip  chipStripLayout
+	Add    tasteRect
+	HasAdd bool
+}
+
+func chatReactionTargetsForWidths(widths []int32, chipCount int, g chatReactionGeom, chipH, rowGap, colGap int32, scale func(int32) int32) reactionTargets {
+	strip := chipStripBoxes(widths, chipCount, g.BubbleL, g.ChipsTopVisual, g.BubbleR, chipH, rowGap, colGap, g.Own)
+	t := reactionTargets{Strip: strip}
+	if chipCount <= 0 {
+		t.Add = chatAddButtonRect(g, scale)
+		t.HasAdd = true
+	}
+	return t
+}
+
+func commentRootTargetsForWidths(widths []int32, f commentRootFrames, chipH, rowGap, colGap int32) reactionTargets {
+	strip := chipStripBoxes(widths, len(widths), f.Chips.L, f.Chips.T, f.Chips.R, chipH, rowGap, colGap, false)
+	return reactionTargets{Strip: strip, Add: f.ReactBtn, HasAdd: true}
+}
+
+const (
+	chipHitNone = iota
+	chipHitReaction
+	chipHitGhost
+	chipHitAdd
+)
+
+type chipHit struct {
+	Kind  int
+	Index int
+}
+
+func hitReactionTargets(x, y int32, t reactionTargets) chipHit {
+	for i, r := range t.Strip.Chips {
+		if pointInTasteRect(x, y, r) {
+			return chipHit{Kind: chipHitReaction, Index: i}
+		}
+	}
+	if t.Strip.HasGhost && pointInTasteRect(x, y, t.Strip.Ghost) {
+		return chipHit{Kind: chipHitGhost, Index: -1}
+	}
+	if t.HasAdd && pointInTasteRect(x, y, t.Add) {
+		return chipHit{Kind: chipHitAdd, Index: -1}
+	}
+	return chipHit{Kind: chipHitNone, Index: -1}
+}
+
+// reactionHitAction maps a hit to "toggle" (sendReaction on chip emoji), "picker"
+// (open full react picker for ghost/add button) or "" (no reaction action).
+func reactionEmojisOf(reactions []map[string]any) []string {
+	out := make([]string, 0, len(reactions))
+	for _, r := range reactions {
+		out = append(out, mapText(r, "emoji"))
+	}
+	return out
+}
+
+func reactionHitAction(hit chipHit, emojis []string) (string, string) {
+	switch hit.Kind {
+	case chipHitReaction:
+		if hit.Index >= 0 && hit.Index < len(emojis) && strings.TrimSpace(emojis[hit.Index]) != "" {
+			return "toggle", emojis[hit.Index]
+		}
+	case chipHitGhost, chipHitAdd:
+		return "picker", ""
+	}
+	return "", ""
 }
 
 // ---- Draft key isolation and sent cleanup pure model (P1-5) ----
