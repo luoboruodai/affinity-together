@@ -6,9 +6,12 @@ import (
 	"strings"
 )
 
+// statusInput mirrors the inputs of Mac StatusBarPresentation.make plus lobby state.
 type statusInput struct {
 	Joined, Ready, Busy, Recovering, Spectator, Closed, Aligned bool
-	PausedStatus, Issue, Stage, AlignHint, PostError, Notice    string
+	Leaving, LocalShareActive, StateLoaded                      bool
+	PausedStatus, NetStatus, Issue, Stage, SyncStage            string
+	AlignHint, PostError, Notice, FollowName, FollowStatus      string
 	OnlineCount                                                 int
 	TransferLoaded, TransferTotal, TransferETA                  int
 }
@@ -22,6 +25,7 @@ type statusBarState struct {
 	PercentText, ETAText string
 	RecoverLabel         string
 	ShowRecover          bool
+	CanCancel            bool
 }
 
 func truncateStatusText(s string, maxRunes int) string {
@@ -32,6 +36,8 @@ func truncateStatusText(s string, maxRunes int) string {
 	return string(r[:maxRunes-1]) + "…"
 }
 
+// formatStatusETA ports StatusBarView.swift StatusProgress.etaText for positive
+// durations; Windows maps core's null ETA (unmarshalled as 0) to 估算中 mid-transfer.
 func formatStatusETA(seconds int) string {
 	if seconds <= 0 {
 		return "估算中"
@@ -39,16 +45,15 @@ func formatStatusETA(seconds int) string {
 	if seconds < 60 {
 		return fmt.Sprintf("约 %d 秒", seconds)
 	}
-	if seconds < 3600 {
-		m := (seconds + 30) / 60
-		if m > 59 {
-			m = 59
-		}
-		return fmt.Sprintf("约 %d 分钟", m)
+	minutes := seconds / 60
+	rest := seconds % 60
+	if rest == 0 {
+		return fmt.Sprintf("约 %d 分", minutes)
 	}
-	return fmt.Sprintf("约 %d 小时", (seconds+1800)/3600)
+	return fmt.Sprintf("约 %d 分 %d 秒", minutes, rest)
 }
 
+// formatTransferBytes ports StatusProgress.byteLabel (integer KB division).
 func formatTransferBytes(n int) string {
 	if n < 0 {
 		n = 0
@@ -57,7 +62,7 @@ func formatTransferBytes(n int) string {
 	case n >= 1024*1024:
 		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
 	case n >= 1024:
-		return fmt.Sprintf("%.0f KB", float64(n)/1024)
+		return fmt.Sprintf("%d KB", n/1024)
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
@@ -81,43 +86,112 @@ func statusStageText(stage string) string {
 		return "正在同步"
 	}
 	if strings.TrimSpace(stage) != "" {
-		return truncateStatusText(stage, 14)
+		return truncateStatusText(stage, 28)
 	}
 	return "正在同步"
 }
 
+func statusProgressIsAligned(alignment string) bool {
+	return strings.Contains(alignment, "已自动识别对齐") ||
+		strings.Contains(alignment, "已对齐") ||
+		strings.Contains(alignment, "画布尺寸")
+}
+
+func statusProgressFraction(loaded, total int) (float64, bool) {
+	if total <= 0 {
+		return 0, false
+	}
+	return math.Max(0, math.Min(1, float64(loaded)/float64(total))), true
+}
+
+// statusIndeterminateSegment ports StatusProgressCapsule indeterminate bar:
+// segmentWidth = min(track, max(min(44, track), track*0.32)), reduceMotion -> centered.
+func statusIndeterminateSegment(trackW int32, phase float64, reduceMotion bool, scale func(int32) int32) (segX, segW int32) {
+	if trackW <= 0 {
+		return 0, 0
+	}
+	cap44 := scale(44)
+	minSeg := cap44
+	if trackW < cap44 {
+		minSeg = trackW
+	}
+	segWf := math.Max(float64(minSeg), float64(trackW)*0.32)
+	if segWf > float64(trackW) {
+		segWf = float64(trackW)
+	}
+	segW = int32(math.Round(segWf))
+	if segW > trackW {
+		segW = trackW
+	}
+	travel := float64(trackW - segW)
+	offset := travel * 0.5
+	if !reduceMotion {
+		phase = math.Max(0, math.Min(1, phase))
+		// Mac easeInOut autoreverse: ease each leg of the ping-pong cycle.
+		eased := 0.5 - 0.5*math.Cos(math.Pi*phase)
+		offset = travel * eased
+	}
+	return int32(math.Round(offset)), segW
+}
+
+// statusIndeterminatePhase maps wall-clock milliseconds onto a 0..1 ping-pong
+// cycle (1.1s each direction, matching repeatForever(autoreverses: true)).
+func statusIndeterminatePhase(unixMilli int64) float64 {
+	const halfPeriod = 1100
+	cycle := int64(2 * halfPeriod)
+	pos := ((unixMilli % cycle) + cycle) % cycle
+	if pos < halfPeriod {
+		return float64(pos) / float64(halfPeriod)
+	}
+	return float64(cycle-pos) / float64(halfPeriod)
+}
+
 func computeStatusBar(in statusInput) statusBarState {
-	pct, pctText, etaText := 0, "", ""
-	if in.TransferTotal > 0 {
-		frac := math.Max(0, math.Min(1, float64(in.TransferLoaded)/float64(in.TransferTotal)))
-		pct = int(math.Round(frac * 100))
-		pctText = fmt.Sprintf("%d%%", pct)
+	frac, hasFrac := statusProgressFraction(in.TransferLoaded, in.TransferTotal)
+	pctText, etaText, byteDetail := "", "", ""
+	if hasFrac {
+		pctText = fmt.Sprintf("%d%%", int(math.Round(frac*100)))
 		if in.TransferLoaded >= in.TransferTotal {
 			etaText = "即将完成"
 		} else {
 			etaText = formatStatusETA(in.TransferETA)
 		}
-	}
-	detailProgress := func() string {
-		if in.TransferTotal > 0 {
-			s := fmt.Sprintf("%s %d%%（%s / %s，%s）", statusStageText(in.Stage), pct, formatTransferBytes(in.TransferLoaded), formatTransferBytes(in.TransferTotal), etaText)
-			return s
-		}
-		return statusStageText(in.Stage) + "…"
+		byteDetail = fmt.Sprintf("%s / %s", formatTransferBytes(in.TransferLoaded), formatTransferBytes(in.TransferTotal))
 	}
 
 	if !in.Joined {
 		if in.Busy {
-			st := statusBarState{Kind: "progress", Text: statusStageText(in.Stage), Icon: "loader-circle", Progress: -1, Indeterminate: true, Detail: detailProgress() + "。可点右侧取消中止。"}
-			if in.TransferTotal > 0 {
+			title := "正在准备"
+			if strings.TrimSpace(in.Stage) != "" {
+				title = statusStageText(in.Stage)
+			}
+			parts := []string{}
+			if byteDetail != "" {
+				parts = append(parts, byteDetail)
+			}
+			if hasFrac && etaText != "" {
+				parts = append(parts, etaText)
+			}
+			detail := title
+			if len(parts) > 0 {
+				detail = title + " · " + strings.Join(parts, " · ")
+			}
+			detail += "。可点取消中止。"
+			st := statusBarState{
+				Kind: "progress", Text: title, Detail: detail, Icon: "loader-circle",
+				Indeterminate: true, Progress: -1, CanCancel: true,
+			}
+			if hasFrac {
 				st.Indeterminate = false
-				st.Progress = math.Max(0, math.Min(1, float64(in.TransferLoaded)/float64(in.TransferTotal)))
+				st.Progress = frac
 				st.PercentText, st.ETAText = pctText, etaText
 			}
 			return st
 		}
 		if strings.TrimSpace(in.Issue) != "" {
-			return statusBarState{Kind: "issue", Text: truncateStatusText(in.Issue, 36), Detail: in.Issue, Icon: "circle-alert"}
+			title := emptyStateErrorTitle(in.Issue)
+			friendly := title + "，" + emptyStateErrorReassurance(in.Issue)
+			return statusBarState{Kind: "issue", Text: friendly, Detail: in.Issue, Icon: "circle-alert"}
 		}
 		if !in.Ready {
 			return statusBarState{Kind: "idle", Text: "正在启动本地协作服务…", Detail: "正在启动本地协作服务，请稍候。", Dot: true}
@@ -125,46 +199,146 @@ func computeStatusBar(in statusInput) statusBarState {
 		return statusBarState{Kind: "idle", Text: "准备就绪", Detail: "输入昵称后即可创建或加入房间。", Dot: true, DotOnline: true}
 	}
 
-	// Mac checks roomClosed first: a closed room never offers retry/resume from stale state.
+	// Closed room always wins over stale recovery/progress signals (red line).
 	if in.Closed {
-		return statusBarState{Kind: "issue", Text: "房间已结束", Detail: "房间已结束，已有讨论仍可查看，离开后可重新加入新房间。", Icon: "circle-alert"}
+		return statusBarState{
+			Kind: "issue", Text: "房间已结束",
+			Detail: "房主已结束这个房间。已有讨论仍可查看，离开房间后可加入新房间。",
+			Icon:   "info",
+		}
 	}
+
+	// Failed outgoing draft keeps an explicit retry affordance (never on a closed room).
 	if strings.TrimSpace(in.PostError) != "" {
-		return statusBarState{Kind: "issue", Text: "发送未送达 · 点右侧重试", Detail: in.PostError, Icon: "circle-alert", ShowRecover: true, RecoverLabel: "重试"}
+		return statusBarState{
+			Kind: "issue", Text: "发送未送达 · 点右侧重试", Detail: in.PostError,
+			Icon: "circle-alert", ShowRecover: true, RecoverLabel: "重试",
+		}
 	}
-	if in.Recovering {
-		return statusBarState{Kind: "progress", Text: "正在检查连接…", Detail: "正在检查文档与房间连接，恢复后会自动继续。", Icon: "loader-circle", Indeterminate: true, Progress: -1}
+
+	// StatusBarPresentation.make checks progress before warnings.
+	progressTitle := ""
+	switch {
+	case in.Busy:
+		progressTitle = "正在准备"
+		if strings.TrimSpace(in.Stage) != "" {
+			progressTitle = statusStageText(in.Stage)
+		}
+	case strings.TrimSpace(in.SyncStage) != "":
+		progressTitle = in.SyncStage
+	case strings.TrimSpace(in.Stage) != "" && in.PausedStatus == "" && in.Issue == "":
+		progressTitle = statusStageText(in.Stage)
+	case in.Recovering:
+		progressTitle = "正在检查并恢复同步…"
+	case strings.Contains(in.AlignHint, "正在对齐") || strings.Contains(in.AlignHint, "依次点两个对角"):
+		progressTitle = "正在对齐画布…"
+	case !in.StateLoaded:
+		progressTitle = "正在读取房间数据…"
 	}
-	if strings.TrimSpace(in.PausedStatus) != "" {
-		return statusBarState{Kind: "issue", Text: "同步已暂停", Detail: in.PausedStatus, Icon: "circle-alert", ShowRecover: true, RecoverLabel: "恢复"}
-	}
-	if strings.TrimSpace(in.Issue) != "" {
-		return statusBarState{Kind: "issue", Text: truncateStatusText(in.Issue, 20), Detail: in.Issue, Icon: "circle-alert", ShowRecover: true, RecoverLabel: "恢复"}
-	}
-	if in.TransferTotal > 0 || in.Stage != "" || in.Busy {
-		st := statusBarState{Kind: "progress", Text: statusStageText(in.Stage), Detail: detailProgress(), Indeterminate: true, Progress: -1}
-		if in.TransferTotal > 0 {
+	if progressTitle != "" {
+		parts := []string{}
+		if byteDetail != "" {
+			parts = append(parts, byteDetail)
+		}
+		if hasFrac && etaText != "" {
+			parts = append(parts, etaText)
+		}
+		detail := progressTitle
+		if len(parts) > 0 {
+			detail = progressTitle + " · " + strings.Join(parts, " · ")
+		}
+		st := statusBarState{
+			Kind: "progress", Text: progressTitle, Detail: detail, Icon: "loader-circle",
+			Indeterminate: true, Progress: -1, CanCancel: in.Busy,
+		}
+		if hasFrac {
 			st.Indeterminate = false
-			st.Progress = math.Max(0, math.Min(1, float64(in.TransferLoaded)/float64(in.TransferTotal)))
+			st.Progress = frac
 			st.PercentText, st.ETAText = pctText, etaText
 		}
 		return st
 	}
-	if in.Spectator {
-		return statusBarState{Kind: "idle", Text: "仅聊天", Detail: spectatorOnlyChatText + "：可正常发言和回应，暂不同步文档修改。", Icon: "eye"}
-	}
-	if strings.Contains(in.AlignHint, "依次点两个对角") {
-		return statusBarState{Kind: "idle", Text: "画布对齐中", Detail: in.AlignHint, Icon: "crosshair"}
-	}
-	if in.Aligned {
-		detail := "画布已对齐，改动会实时同步。"
-		if in.Notice != "" && in.Notice != "已复制房间令牌" {
-			detail = in.Notice + " · " + detail
+
+	cleanPause := strings.TrimSpace(in.PausedStatus)
+	cleanNet := strings.TrimSpace(in.NetStatus)
+	cleanErr := strings.TrimSpace(in.Issue)
+	if cleanPause != "" || cleanNet != "" || cleanErr != "" {
+		rawParts := []string{}
+		for _, s := range []string{cleanPause, cleanNet, cleanErr} {
+			if s != "" {
+				rawParts = append(rawParts, s)
+			}
 		}
-		return statusBarState{Kind: "idle", Text: "已对齐", Detail: detail, Dot: true, DotOnline: true}
+		friendly := roomErrorTitle(in.Issue)
+		showResume := cleanPause != "" || cleanErr != ""
+		if cleanPause != "" {
+			friendly = "画布同步已暂停"
+		} else if cleanNet != "" {
+			lower := strings.ToLower(cleanNet)
+			if strings.Contains(cleanNet, "断开") || strings.Contains(cleanNet, "重连") || strings.Contains(lower, "offline") {
+				friendly = "连接中断，正在重连"
+			} else {
+				friendly = "网络连接有波动"
+			}
+		}
+		st := statusBarState{
+			Kind: "issue", Text: friendly, Detail: strings.Join(rawParts, "\n\n"),
+			Icon: "circle-alert", ShowRecover: showResume,
+		}
+		if showResume {
+			st.RecoverLabel = "恢复"
+		}
+		return st
 	}
-	detail := fmt.Sprintf("已连接房间，%d 人在线。点右上角准星对齐画布后可同步图层位置。", max(0, in.OnlineCount))
-	return statusBarState{Kind: "idle", Text: fmt.Sprintf("已连接 · %d 人在线", max(0, in.OnlineCount)), Detail: detail, Dot: true, DotOnline: true}
+
+	if in.Leaving {
+		return statusBarState{Kind: "idle", Text: "正在离开房间…", Detail: "正在离开当前房间", Icon: "clock"}
+	}
+	if in.Spectator {
+		return statusBarState{
+			Kind: "idle", Text: "仅聊天 · 文档不同",
+			Detail: "仅聊天模式未下载或写入对方图层，聊天与回应照常", Icon: "message-circle",
+		}
+	}
+	if strings.TrimSpace(in.FollowName) != "" {
+		detail := in.FollowStatus
+		if strings.TrimSpace(detail) == "" {
+			detail = "正在跟随 " + in.FollowName + " 的画布视角"
+		}
+		return statusBarState{Kind: "idle", Text: "跟随" + in.FollowName + "中", Detail: detail, Icon: "cursor"}
+	}
+	if in.LocalShareActive {
+		detail := in.FollowStatus
+		if strings.TrimSpace(detail) == "" {
+			detail = "成员可将画布对齐到你的视角"
+		}
+		return statusBarState{Kind: "idle", Text: "正在分享本端视角", Detail: detail, Icon: "eye"}
+	}
+	if strings.TrimSpace(in.FollowStatus) != "" {
+		icon := "crosshair"
+		if strings.Contains(in.FollowStatus, "未能") || strings.Contains(in.FollowStatus, "无法") {
+			icon = "info"
+		}
+		return statusBarState{Kind: "idle", Text: in.FollowStatus, Detail: in.FollowStatus, Icon: icon}
+	}
+	if in.Aligned || statusProgressIsAligned(in.AlignHint) {
+		detail := in.AlignHint
+		if strings.TrimSpace(detail) == "" {
+			detail = "画布已对齐"
+		}
+		return statusBarState{
+			Kind: "idle", Text: fmt.Sprintf("已对齐 · %d 人在线", max(0, in.OnlineCount)),
+			Detail: detail, Dot: true, DotOnline: true,
+		}
+	}
+	detail := in.AlignHint
+	if strings.TrimSpace(detail) == "" {
+		detail = "画布尚未对齐"
+	}
+	return statusBarState{
+		Kind: "idle", Text: fmt.Sprintf("已连接 · %d 人在线", max(0, in.OnlineCount)),
+		Detail: detail, Dot: true, DotOnline: true,
+	}
 }
 
 type emptyStateSpec struct {
@@ -172,6 +346,7 @@ type emptyStateSpec struct {
 	Icon, Title, Desc               string
 	PrimaryLabel, PrimaryAction     string
 	SecondaryLabel, SecondaryAction string
+	PrimaryEnabled                  bool
 	Compact                         bool
 }
 
@@ -183,85 +358,124 @@ func emptySearchTitle(query string) string {
 	return fmt.Sprintf("没有找到「%s」", truncateStatusText(q, 14))
 }
 
+// buildEmptyState ports Panel.swift roots/chat/activities and EmptyStateView copy.
 func buildEmptyState(kind, query string, spectator, canvasAvailable bool) emptyStateSpec {
 	switch kind {
 	case "search-empty":
 		spec := emptyStateSpec{Kind: kind, Icon: "search", Title: emptySearchTitle(query), Desc: "换个关键词试试，或清空搜索浏览全部表情", Compact: true}
 		if strings.TrimSpace(query) != "" {
-			spec.PrimaryLabel, spec.PrimaryAction = "清空搜索", "clear-search"
+			spec.PrimaryLabel, spec.PrimaryAction, spec.PrimaryEnabled = "清空搜索", "clear-search", true
 		}
 		return spec
 	case "activity":
-		return emptyStateSpec{Kind: kind, Icon: "clock", Title: "暂无动态", Desc: "成员的移动和修改会出现在这里"}
+		return emptyStateSpec{
+			Kind: kind, Icon: "clock", Title: "暂无动态",
+			Desc: "成员的移动、选中和修改会出现在这里",
+		}
 	case "comments":
 		if spectator {
 			return emptyStateSpec{
-				Kind: "spectator", Icon: "eye", Title: "仅聊天模式",
-				Desc:           "文档不同，暂不同步评论，可参与发言",
-				SecondaryLabel: "切到发言", SecondaryAction: "switch-chat",
+				Kind: "spectator", Icon: "message-circle", Title: "仅聊天 · 未绑定画布",
+				Desc:         "仅聊天模式只同步聊天与回应，不同步画布图层。切到「发言」参与讨论，已写的评论草稿会保留。",
+				PrimaryLabel: "切到发言", PrimaryAction: "switch-chat", PrimaryEnabled: true,
 			}
 		}
+		canPick := !spectator && canvasAvailable
 		spec := emptyStateSpec{
-			Kind: kind, Icon: "message-square", Title: "还没有评论",
-			Desc:           "选图层，或点「画布选点」标位置",
+			Kind: kind, Icon: "pin", Title: "还没有评论",
+			Desc:         "选一个图层，或点「画布选点」标出位置。",
+			PrimaryLabel: "画布选点", PrimaryAction: "place-comment", PrimaryEnabled: canPick,
 			SecondaryLabel: "切到发言", SecondaryAction: "switch-chat",
 		}
-		if canvasAvailable {
-			spec.PrimaryLabel, spec.PrimaryAction = "画布选点", "place-comment"
-		} else {
-			spec.Desc = "先在 Affinity 对齐画布再标记位置"
+		if !canPick {
+			spec.Desc = "画布尚未连接或未就绪，暂时不能选点。可先切到「发言」边聊边看，评论草稿会保留。"
 		}
 		return spec
 	default:
 		return emptyStateSpec{
-			Kind: "chat", Icon: "message-circle", Title: "还没有发言",
-			Desc:         "边聊边改，先说第一句吧",
-			PrimaryLabel: "写第一句", PrimaryAction: "focus-draft",
+			Kind: "chat", Icon: "message-square", Title: "还没有发言",
+			Desc:         "在这块画布下边聊边改，先说第一句吧。",
+			PrimaryLabel: "写第一句", PrimaryAction: "focus-draft", PrimaryEnabled: true,
 		}
 	}
+}
+
+// threadReplyTailSpec ports Panel.swift conversation tail (.row EmptyStateView).
+func threadReplyTailSpec(replyCount int) emptyStateSpec {
+	if replyCount > 0 {
+		return emptyStateSpec{}
+	}
+	return emptyStateSpec{Kind: "row", Title: "还没有回复，在下方写下第一句", Compact: true}
 }
 
 type emptyStateLayout struct {
 	Badge, Icon, Title, Desc, Primary, Secondary tasteRect
 }
 
+// estimateEmptyDescHeight estimates wrapped 12pt description height with 2pt line spacing.
+func estimateEmptyDescHeight(desc string, maxW int32, scale func(int32) int32) int32 {
+	if strings.TrimSpace(desc) == "" {
+		return 0
+	}
+	avail := max(int32(1), maxW)
+	var lineW int32
+	lines := int32(1)
+	for _, r := range []rune(desc) {
+		adv := scale(7)
+		if r > 0x2e7f {
+			adv = scale(12)
+		}
+		if lineW+adv > avail && lineW > 0 {
+			lines++
+			lineW = 0
+		}
+		lineW += adv
+	}
+	if lines > 4 {
+		lines = 4
+	}
+	return lines * scale(16)
+}
+
 func emptyStateRects(areaW, areaH int32, spec emptyStateSpec, scale func(int32) int32) emptyStateLayout {
-	badgeSide := scale(56)
+	badgeSide := scale(60)
 	iconSide := scale(26)
 	if spec.Compact {
 		badgeSide = scale(40)
 		iconSide = scale(18)
 	}
-	titleH, descH := scale(24), scale(20)
-	btnH, btnGap := scale(30), scale(8)
+	titleH := scale(22)
+	descH := estimateEmptyDescHeight(spec.Desc, areaW-scale(40), scale)
+	btnH, btnGap := scale(28), scale(12)
 	hasPrimary := spec.PrimaryLabel != "" && spec.PrimaryAction != ""
 	hasSecondary := spec.SecondaryLabel != "" && spec.SecondaryAction != ""
-	buttonsH := int32(0)
-	if hasPrimary || hasSecondary {
-		buttonsH = btnH
+	hasButtons := hasPrimary || hasSecondary
+
+	groupH := badgeSide + scale(14) + titleH
+	if descH > 0 {
+		groupH += scale(6) + descH
 	}
-	groupH := badgeSide + scale(12) + titleH + scale(4) + descH + buttonsH
-	if buttonsH > 0 {
-		groupH += scale(12)
+	if hasButtons {
+		groupH += scale(14) + btnH
 	}
-	top := int32(float64(areaH)*0.36) - groupH/2
-	if top < scale(8) {
-		top = scale(8)
-	}
+	top := max(scale(8), (areaH-groupH)/2)
 	maxL, maxR := scale(8), max(scale(8), areaW-scale(8))
 	center := areaW / 2
 	badge := tasteRect{center - badgeSide/2, top, center + badgeSide/2, top + badgeSide}
-	titleT := badge.B + scale(12)
+	titleT := badge.B + scale(14)
 	title := tasteRect{maxL, titleT, maxR, titleT + titleH}
-	desc := tasteRect{maxL, title.B + scale(4), maxR, title.B + scale(4) + descH}
-	cursorY := desc.B + scale(12)
-	btnWidth := func(label string) int32 {
-		w := int32(len([]rune(label)))*scale(13) + scale(28)
-		return max(scale(72), min(scale(168), w))
+	desc := tasteRect{maxL, title.B, maxR, title.B}
+	if descH > 0 {
+		desc = tasteRect{maxL, title.B + scale(6), maxR, title.B + scale(6) + descH}
+	}
+	cursorY := desc.B + scale(14)
+	btnWidth := func(label string, pad int32) int32 {
+		w := int32(len([]rune(label)))*scale(12) + pad*2
+		return max(scale(64), min(scale(180), w))
 	}
 	var primary, secondary tasteRect
 	if hasPrimary && hasSecondary {
-		pw, sw := btnWidth(spec.PrimaryLabel), btnWidth(spec.SecondaryLabel)
+		pw, sw := btnWidth(spec.PrimaryLabel, scale(14)), btnWidth(spec.SecondaryLabel, scale(8))
 		if pw+btnGap+sw <= areaW-2*scale(12) {
 			left := center - (pw+btnGap+sw)/2
 			primary = tasteRect{left, cursorY, left + pw, cursorY + btnH}
@@ -271,10 +485,10 @@ func emptyStateRects(areaW, areaH int32, spec emptyStateSpec, scale func(int32) 
 			secondary = tasteRect{center - sw/2, primary.B + scale(6), center + sw/2, primary.B + scale(6) + btnH}
 		}
 	} else if hasPrimary {
-		pw := btnWidth(spec.PrimaryLabel)
+		pw := btnWidth(spec.PrimaryLabel, scale(14))
 		primary = tasteRect{center - pw/2, cursorY, center + pw/2, cursorY + btnH}
 	} else if hasSecondary {
-		sw := btnWidth(spec.SecondaryLabel)
+		sw := btnWidth(spec.SecondaryLabel, scale(8))
 		secondary = tasteRect{center - sw/2, cursorY, center + sw/2, cursorY + btnH}
 	}
 	clampR := func(r tasteRect) tasteRect {
@@ -292,7 +506,7 @@ func iconInBadge(b tasteRect, iconSide int32) tasteRect {
 }
 
 func emptyStateActionAt(x, y int32, l emptyStateLayout, spec emptyStateSpec) string {
-	if spec.PrimaryAction != "" && pointInTasteRect(x, y, l.Primary) {
+	if spec.PrimaryAction != "" && spec.PrimaryEnabled && pointInTasteRect(x, y, l.Primary) {
 		return spec.PrimaryAction
 	}
 	if spec.SecondaryAction != "" && pointInTasteRect(x, y, l.Secondary) {
@@ -307,22 +521,21 @@ func shiftEmptyLayout(l emptyStateLayout, dx, dy int32) emptyStateLayout {
 }
 
 type statusRowActionFlags struct {
-	ShowMark, ShowAlign, ShowRecover bool
+	ShowMark, ShowAlign, ShowRecover, ShowCancel bool
 }
 
 // computeStatusRowActionFlags drives the real controls overlaid on the status row.
-// Normal idle bars get a clickable crosshair align action (plus pin on comment roots).
 func computeStatusRowActionFlags(in statusInput, tab string, thread int) statusRowActionFlags {
 	st := computeStatusBar(in)
-	canAlign := in.Joined && !in.Closed && !in.Spectator && st.Kind == "idle"
+	canAlign := in.Joined && !in.Closed && !in.Spectator && !in.Leaving && st.Kind == "idle"
 	return statusRowActionFlags{
 		ShowAlign:   canAlign,
 		ShowMark:    canAlign && tab == "comments" && thread == 0,
 		ShowRecover: st.ShowRecover && !in.Closed,
+		ShowCancel:  in.Busy && st.Kind == "progress" && st.CanCancel && !in.Closed,
 	}
 }
 
-// statusRecoverActionAllowed is the guard shared by retry/resume click handlers.
 func statusRecoverActionAllowed(in statusInput) bool {
 	return in.Joined && !in.Closed && computeStatusBar(in).ShowRecover
 }
@@ -358,18 +571,6 @@ func statusProgressTextRects(r tasteRect, rightText string, leftReserve, rightRe
 }
 
 func lobbyStatusBounds(winW int32, joining, busy bool, scale func(int32) int32) (tasteRect, tasteRect) {
-	gap := scale(20)
-	full := max(scale(40), winW-2*gap)
-	submitY := scale(202)
-	if joining {
-		submitY += scale(78)
-	}
-	top := submitY + scale(44)
-	cancelR := min(winW-gap, gap+full)
-	cancel := tasteRect{cancelR - scale(64), top + scale(1), cancelR, top + scale(29)}
-	endR := cancelR
-	if busy {
-		endR = cancel.L - scale(8)
-	}
-	return tasteRect{gap, top, max(gap, endR), top + scale(30)}, cancel
+	l := lobbyLayout(winW, joining, busy, false, scale)
+	return l.StatusBar, l.CancelBtn
 }

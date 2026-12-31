@@ -7,7 +7,6 @@ import (
 	"math"
 	"os"
 	"runtime"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -67,6 +66,10 @@ const (
 	replyCancelID
 	typingID
 	statusAlignID
+	lobbyInviteErrID
+	fallbackTextID
+	fallbackPickID
+	fallbackChatID
 )
 
 type postIntent struct {
@@ -79,7 +82,9 @@ type panel struct {
 	bridge                                                                        coreBridge
 	cvs                                                                           *canvas
 	ready, joined, joining, busy, leaving, owner, closed, recovering, stateLoaded bool
-	me, token, title, status, issue, stage, tab, notice                           string
+	baselinePending                                                               bool
+	me, token, title, status, paused, syncStage, inviteIssue                      string
+	issue, stage, tab, notice                                                     string
 	spectator                                                                     bool
 	transferLoaded, transferTotal, transferETA                                    int
 	thread                                                                        int
@@ -87,6 +92,7 @@ type panel struct {
 	peers, entries, feed, display                                                 []map[string]any
 	selected                                                                      []any
 	drafts                                                                        map[string]string
+	alternatives                                                                  map[string]string
 	failures                                                                      map[string]*postIntent
 	errors                                                                        map[string]string
 	pending                                                                       *postIntent
@@ -115,6 +121,7 @@ type panel struct {
 	replyTarget                                                                   int
 	lastActivityText                                                              string
 	statusLayoutSig, statusDrawSig, lastEmptyKey                                  string
+	emptySince                                                                    time.Time
 }
 
 var roomTitleFont uintptr
@@ -177,13 +184,13 @@ func (p *panel) init() {
 	for _, c := range []struct {
 		id   int
 		name string
-	}{{joinID, "加入房间"}, {createID, "创建房间"}, {submitID, "加入房间"}, {cancelID, "取消"}, {inviteID, "＋"}, {alignID, "对齐画布"}, {commentsID, "评论"}, {chatID, "发言"}, {activityID, "动态"}, {sendID, "发送"}, {leaveID, "离开房间"}, {backID, "返回"}, {markID, "画布选点"}, {reactionID, "表情"}, {retryID, "重试"}, {membersID, "在线成员"}, {historyID, "回复提醒"}, {roomMenuID, "房间菜单"}, {statusID, ""}, {historyCloseID, "收起回复提醒"}, {toastID, "已复制房间令牌"}, {noticeFirstID, ""}, {noticeSecondID, ""}, {noticeThirdID, ""}, {noticeCloseFirstID, "收起这条提醒"}, {noticeCloseSecondID, "收起这条提醒"}, {noticeCloseThirdID, "收起这条提醒"}, {infoActionID, "检查并恢复"}, {infoCloseID, "关闭提示"}, {replyCancelID, "取消"}, {statusAlignID, "对齐画布"}} {
+	}{{joinID, "加入房间"}, {createID, "创建房间"}, {submitID, "加入房间"}, {cancelID, "取消"}, {inviteID, "＋"}, {alignID, "对齐画布"}, {commentsID, "评论"}, {chatID, "发言"}, {activityID, "动态"}, {sendID, "发送"}, {leaveID, "离开房间"}, {backID, "返回"}, {markID, "画布选点"}, {reactionID, "表情"}, {retryID, "重试"}, {membersID, "在线成员"}, {historyID, "回复提醒"}, {roomMenuID, "房间菜单"}, {statusID, ""}, {historyCloseID, "收起回复提醒"}, {toastID, "已复制房间令牌"}, {noticeFirstID, ""}, {noticeSecondID, ""}, {noticeThirdID, ""}, {noticeCloseFirstID, "收起这条提醒"}, {noticeCloseSecondID, "收起这条提醒"}, {noticeCloseThirdID, "收起这条提醒"}, {infoActionID, "检查并恢复"}, {infoCloseID, "关闭提示"}, {replyCancelID, "取消"}, {statusAlignID, "对齐画布"}, {fallbackPickID, "画布选点"}, {fallbackChatID, "切到发言"}} {
 		p.add(c.id, "BUTTON", c.name, 0x1000b)
 	}
 	for _, c := range []struct {
 		id int
 		t  string
-	}{{titleID, "Together"}, {nameLabel, "你的名字"}, {tokenLabel, "邀请令牌"}, {onlineCountID, ""}, {historySurfaceID, ""}, {historyTitleID, "回复提醒"}, {lobbyHelpID, ""}, {emptyID, ""}, {infoSurfaceID, ""}, {infoTextID, ""}, {typingID, ""}} {
+	}{{titleID, "Together"}, {nameLabel, "你的名字"}, {tokenLabel, "邀请令牌"}, {onlineCountID, ""}, {historySurfaceID, ""}, {historyTitleID, "回复提醒"}, {lobbyHelpID, ""}, {emptyID, ""}, {infoSurfaceID, ""}, {infoTextID, ""}, {typingID, ""}, {lobbyInviteErrID, ""}, {fallbackTextID, ""}} {
 		p.add(c.id, "STATIC", c.t, 0x80)
 	}
 	p.editOriginals = map[uintptr]uintptr{}
@@ -217,11 +224,18 @@ func (p *panel) init() {
 		ui32.NewProc("ShowWindow").Call(p.h, 9)
 		ui32.NewProc("SetForegroundWindow").Call(p.h)
 	}, func(x, y float64) {
+		// Mac overlay.placed -> choose(.comments) clears thread & inlineReplyID and focuses composer.
 		p.tab = "comments"
 		p.thread = 0
+		p.replyTarget = 0
 		p.point = map[string]any{"x": x, "y": y}
+		p.issue = ""
+		p.cvs.activeThread(0)
 		p.switchDraft()
 		p.render(true)
+		if h := p.controls[draftID]; h != 0 {
+			ui32.NewProc("SetFocus").Call(h)
+		}
 	})
 	p.cvs.setPanelWindow(p.h)
 	p.bridge.window = p.h
@@ -267,7 +281,7 @@ func (p *panel) replyAuthorName() string {
 func (p *panel) switchDraft() {
 	p.suppress = true
 	setText(p.controls[draftID], p.drafts[p.key()])
-	placeholder := composerPlaceholder(p.tab, p.thread, p.replyTarget, p.replyAuthorName())
+	placeholder := panelComposerPlaceholder(p.tab, p.thread, p.replyTarget)
 	p.setEditHint(draftID, placeholder)
 	p.suppress = false
 }
@@ -325,7 +339,73 @@ func (p *panel) activityLineText() string {
 	if !p.joined || p.closed {
 		return ""
 	}
-	return peerActivityText(p.peers, p.me)
+	return panelActivityPromptText(p.peers, p.me)
+}
+
+func (p *panel) composerGate() composerGateInput {
+	canvasOK := p.cvs != nil && p.cvs.available
+	draft := p.drafts[p.key()]
+	if h := p.controls[draftID]; h != 0 {
+		draft = getText(h)
+	}
+	return composerGateInput{
+		Joined: p.joined, Leaving: p.leaving, Closed: p.closed,
+		Spectator: p.spectator, CanvasAvailable: canvasOK,
+		Pending: p.pending != nil, HasDraft: strings.TrimSpace(draft) != "",
+		Tab: p.tab, Thread: p.thread, ReplyTarget: p.replyTarget,
+		PointSet: p.point != nil, SelectionCount: len(p.selected),
+	}
+}
+
+func (p *panel) fallbackBannerSpec() commentFallbackSpec {
+	drafts := p.drafts
+	if p.key() == "comments" {
+		if h := p.controls[draftID]; h != 0 {
+			drafts = map[string]string{}
+			for k, v := range p.drafts {
+				drafts[k] = v
+			}
+			drafts["comments"] = getText(h)
+		}
+	}
+	return commentFallbackSpecFor(p.composerGate(), p.stateLoaded, countCommentEntries(p.entries), drafts)
+}
+
+// switchToChatKeepingDraft ports Panel.swift switchToChatKeepingDraft:
+// copies a non-empty comment draft into an empty chat draft, keeps both keys.
+func (p *panel) switchToChatKeepingDraft() {
+	if h := p.controls[draftID]; h != 0 && !p.suppress {
+		if p.drafts == nil {
+			p.drafts = map[string]string{}
+		}
+		p.drafts[p.key()] = getText(h)
+	}
+	p.drafts = draftsAfterSwitchToChat(p.drafts)
+	p.action(chatID)
+}
+
+func (p *panel) focusedNoticeIndex() int {
+	focus, _, _ := ui32.NewProc("GetFocus").Call()
+	openIDs := make([]uintptr, 3)
+	closeIDs := make([]uintptr, 3)
+	for i := 0; i < 3; i++ {
+		openIDs[i] = p.controls[noticeFirstID+i]
+		closeIDs[i] = p.controls[noticeCloseFirstID+i]
+	}
+	idx := noticeSlotForFocus(focus, openIDs, closeIDs)
+	if idx >= 0 && idx >= len(p.inbox.cards()) {
+		return -1
+	}
+	return idx
+}
+
+func (p *panel) replyTargetEntry() map[string]any {
+	for _, e := range p.entries {
+		if num(e, "id") == p.replyTarget {
+			return e
+		}
+	}
+	return nil
 }
 
 func (p *panel) composerTopY(winH int32) int32 {
@@ -342,6 +422,7 @@ func (p *panel) openThread(id int) {
 			p.saveViewport()
 			p.historyOpen = false
 			p.thread = id
+			p.replyTarget = 0
 			if str(e, "kind") == "chat" {
 				p.tab = "chat"
 			} else {
@@ -358,24 +439,10 @@ func (p *panel) openThread(id int) {
 func (p *panel) post() {
 	key := p.key()
 	text := strings.TrimSpace(getText(p.controls[draftID]))
-	if !p.joined || p.pending != nil || p.closed || p.leaving || text == "" {
+	if text == "" || !canPostMessage(p.composerGate()) || p.pending != nil {
 		return
 	}
-	kind := "chat"
-	replyTarget := p.thread
-	if replyTarget == 0 && p.tab == "comments" {
-		replyTarget = p.replyTarget
-	}
-	if replyTarget > 0 {
-		kind = "reply"
-	} else if p.tab == "comments" {
-		kind = "comment"
-		if len(p.selected) == 0 && p.point == nil {
-			p.issue = "请在 Affinity 选中图层，或先在画布选点"
-			p.refresh()
-			return
-		}
-	}
+	kind, replyTarget := postKindAndTarget(p.tab, p.thread, p.replyTarget)
 	old := p.failures[key]
 	if old == nil || old.text != text {
 		req := newID()
@@ -402,6 +469,7 @@ func (p *panel) action(id int) {
 		}
 		p.joining = id == joinID
 		p.issue = ""
+		p.inviteIssue = ""
 		p.render(true)
 	case submitID:
 		name := strings.TrimSpace(getText(p.controls[nameID]))
@@ -417,6 +485,7 @@ func (p *panel) action(id int) {
 		p.stage = "正在准备房间"
 		p.busy = true
 		p.issue = ""
+		p.inviteIssue = ""
 		p.bridge.send(map[string]any{"op": "start", "mode": mode, "name": name, "transport": "relay", "relayURL": roomOrigin, "token": token, "allowAnyBaseline": true, "allowSpectatorFallback": true})
 		p.render(false)
 	case cancelID:
@@ -424,7 +493,7 @@ func (p *panel) action(id int) {
 			p.bridge.send(map[string]any{"op": "cancel"})
 		}
 	case statusID:
-		if p.joined || p.issue != "" {
+		if p.joined || p.issue != "" || p.inviteIssue != "" {
 			p.infoOpen = !p.infoOpen
 			p.historyOpen = false
 			p.layoutFeedback()
@@ -476,13 +545,13 @@ func (p *panel) action(id int) {
 		i := int(int32(send(p.controls[listID], 0x188, 0, 0)))
 		if i >= 0 && i < len(p.display) && p.thread == 0 && p.tab != "activity" {
 			id := num(p.display[i], "id")
-			if p.tab == "chat" {
-				// Clicking a chat message marks it read without jumping (F15/F16).
+			if listActivateAction(p.tab, p.thread) == "mark-read" {
+				// F15/F16: chat activation marks read without jumping pages.
 				p.markThreadRead(id)
 				invalidate(p.controls[listID])
-			} else {
-				// Keyboard/double-click on a comment also only binds inline reply.
-				p.bindInlineReply(id)
+			} else if listActivateAction(p.tab, p.thread) == "open-thread" {
+				// Keyboard Enter / explicit list activation opens detail like Mac rootRow button.
+				p.openThread(id)
 			}
 		}
 	case reactionID:
@@ -501,12 +570,19 @@ func (p *panel) action(id int) {
 			p.reactionFail = p.firstReactionFailure()
 			p.bridge.send(m)
 			p.issue = ""
-		} else if (p.status != "" || p.issue != "") && !p.recovering {
+		} else if (p.paused != "" || p.issue != "") && !p.recovering {
 			p.recovering = true
 			p.recoveryStart = time.Now()
 			p.infoOpen = false
 			p.bridge.send(map[string]any{"op": "resume"})
 		}
+	case fallbackPickID:
+		fb := p.fallbackBannerSpec()
+		if fb.Visible && fb.CanPick && p.cvs != nil && !p.closed && !p.spectator && !p.leaving {
+			p.cvs.placeComment()
+		}
+	case fallbackChatID:
+		p.switchToChatKeepingDraft()
 	case leaveID:
 		if !p.leaving && p.confirmExit() {
 			p.leaving = true
@@ -518,11 +594,14 @@ func (p *panel) action(id int) {
 	p.refresh()
 }
 func (p *panel) confirmExit() bool {
-	if !p.owner || len(p.peers) < 2 || p.closed {
+	if !needsRoomExitConfirm(p.joined, p.owner, p.closed, p.peers, p.me) {
 		return true
 	}
-	v, _, _ := ui32.NewProc("MessageBoxW").Call(p.h, addr(ptr("其他成员仍在协作。结束房间后，此邀请令牌将失效。")), addr(ptr("结束房间？")), 0x124)
-	return v == 6
+	msgTitle, body, cancelLabel, okLabel := roomExitPrompt(p.title, otherMembersCount(p.peers, p.me), false)
+	body += "\n\n" + okLabel + "：点「确定」；" + cancelLabel + "：点「取消」或按 Esc"
+	// MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 (0x131): Esc and Enter both cancel (继续协作).
+	v, _, _ := ui32.NewProc("MessageBoxW").Call(p.h, addr(ptr(body)), addr(ptr(msgTitle)), 0x131)
+	return v == 1
 }
 func (p *panel) memberMenu() {
 	menu, _, _ := ui32.NewProc("CreatePopupMenu").Call()
@@ -583,7 +662,7 @@ func (p *panel) update(m map[string]any) {
 		p.ready = true
 	case "progress":
 		op := str(m, "operation")
-		if op == "start" && p.busy {
+		if op == "start" && p.busy && (yes(m, "active") || m["active"] == nil) {
 			p.stage = str(m, "stage")
 			if total := num(m, "total"); total > 0 {
 				p.transferTotal = total
@@ -602,17 +681,21 @@ func (p *panel) update(m map[string]any) {
 		if op == "resume" {
 			p.recovering = yes(m, "active")
 		}
+		if op == "leave" {
+			p.leaving = yes(m, "active")
+		}
 		if op == "sync" {
 			if yes(m, "active") {
-				p.stage = str(m, "message")
+				p.syncStage = str(m, "message")
 			} else {
-				p.stage = ""
+				p.syncStage = ""
 			}
 		}
 	case "cancelled":
 		p.busy = false
 		p.issue = ""
 		p.stage = ""
+		p.syncStage = ""
 		p.transferTotal = 0
 		p.transferLoaded = 0
 		p.transferETA = 0
@@ -620,6 +703,7 @@ func (p *panel) update(m map[string]any) {
 		p.initialAlignment = true
 		p.joined = true
 		p.stateLoaded = false
+		p.baselinePending = true
 		p.joinedAt = time.Now()
 		p.busy = false
 		p.leaving = false
@@ -630,7 +714,19 @@ func (p *panel) update(m map[string]any) {
 		p.token = str(m, "token")
 		p.me = str(m, "id")
 		p.issue = ""
+		p.inviteIssue = ""
+		p.paused = ""
+		p.status = ""
 		p.stage = ""
+		p.syncStage = ""
+		p.replyTarget = 0
+		p.spectator = yes(m, "spectator")
+		p.pending = nil
+		p.failures = map[string]*postIntent{}
+		p.errors = map[string]string{}
+		p.alternatives = parseAlternatives(m["alternatives"])
+		p.inbox = replyInbox{}
+		p.seen = map[int]int{}
 		p.transferTotal = 0
 		p.transferLoaded = 0
 		p.transferETA = 0
@@ -641,44 +737,51 @@ func (p *panel) update(m map[string]any) {
 	case "state":
 		p.stateLoaded = true
 		p.peers = objs(m["peers"])
-		incoming := objs(m["entries"])
+		rawEntries, hasEntries := m["entries"]
+		p.feed = objs(m["feed"])
+		rows := mergeMacRoomRows(objs(rawEntries), hasEntries, p.feed)
 		visibleRoot := 0
 		if visible, _, _ := ui32.NewProc("IsWindowVisible").Call(p.h); visible != 0 {
 			visibleRoot = p.thread
 		}
 		snapshot := p.inbox.initialized
 		historyCount := len(p.inbox.history)
-		p.inbox.receive(incoming, p.me, visibleRoot)
+		p.inbox.receive(rows, p.me, visibleRoot)
 		if snapshot {
 			known := map[int]bool{}
 			for _, e := range p.entries {
 				known[num(e, "id")] = true
 			}
-			for _, e := range incoming {
+			for _, e := range rows {
 				if !known[num(e, "id")] {
 					p.arrivals[num(e, "id")] = time.Now()
 				}
 			}
 		}
-		p.entries = incoming
+		p.entries = rows
+		if p.baselinePending && (hasEntries || m["feed"] != nil) {
+			seedBaselineSeen(p.seen, rows)
+			p.baselinePending = false
+		}
 		p.noteRead()
 		if p.historyOpen && len(p.inbox.history) != historyCount {
 			p.historyRows()
 		}
-		p.feed = objs(m["feed"])
 		p.selected, _ = m["selection"].([]any)
 		p.spectator = yes(m, "spectator")
-		p.status = str(m, "paused")
+		p.paused = str(m, "paused")
 		if p.spectator {
-			p.status = ""
+			p.paused = ""
 		}
+		p.status = str(m, "status")
 		p.syncTitle()
-		if p.status == "" {
-			p.status = str(m, "status")
-		}
 		p.closed = yes(m, "roomClosed")
 		p.cvs.update(m)
+		if !p.cvs.available {
+			p.point = nil
+		}
 		p.refreshList(false)
+		invalidate(p.controls[listID])
 		invalidate(p.controls[membersID])
 		invalidate(p.controls[historyID])
 	case "sent":
@@ -700,7 +803,10 @@ func (p *panel) update(m map[string]any) {
 				p.replyTarget = 0
 			}
 			if dec.ClearPoint {
-				p.point = nil
+				atPt, _ := item.msg["at"].(map[string]any)
+				if sameCanvasPoint(p.point, atPt) {
+					p.point = nil
+				}
 			}
 			if dec.SwitchEditor {
 				p.switchDraft()
@@ -729,29 +835,35 @@ func (p *panel) update(m map[string]any) {
 			p.failures[p.pending.key] = p.pending
 			p.errors[p.pending.key] = msg
 			p.pending = nil
+		} else if r := p.reactions[id]; r != nil {
+			// Mac Bridge: reaction failure appends failedReactions and never sets global error/issue.
+			if target := num(r, "target"); target > 0 && p.optimisticReactions != nil {
+				delete(p.optimisticReactions[target], str(r, "text"))
+			}
+			p.reactionFail = r
+			if p.failedReactions == nil {
+				p.failedReactions = map[string]map[string]any{}
+			}
+			p.failedReactions[id] = r
+			delete(p.reactions, id)
+		} else if str(m, "field") == "invite" {
+			// Mac routes field=="invite" to inviteError under token field, not global status bar.
+			p.inviteIssue = msg
 		} else {
 			p.issue = msg
-			if r := p.reactions[id]; r != nil {
-				if target := num(r, "target"); target > 0 && p.optimisticReactions != nil {
-					delete(p.optimisticReactions[target], str(r, "text"))
-				}
-				p.reactionFail = r
-				if p.failedReactions == nil {
-					p.failedReactions = map[string]map[string]any{}
-				}
-				p.failedReactions[id] = r
-				delete(p.reactions, id)
-			}
 		}
 		p.busy = false
 		p.recovering = false
 		p.leaving = false
+		p.stage = ""
+		p.syncStage = ""
 		p.transferTotal = 0
 		p.transferLoaded = 0
 		p.transferETA = 0
 	case "left", "stopped":
 		p.spectator = false
 		p.initialAlignment = false
+		p.baselinePending = false
 		p.cvs.close()
 		p.joined = false
 		p.stateLoaded = false
@@ -773,9 +885,13 @@ func (p *panel) update(m map[string]any) {
 		p.reactionFail = nil
 		p.tab = "comments"
 		p.issue = ""
+		p.inviteIssue = ""
+		p.paused = ""
 		p.stage = ""
+		p.syncStage = ""
 		p.notice = ""
 		p.token = ""
+		p.alternatives = nil
 		p.inbox = replyInbox{}
 		p.seen = map[int]int{}
 		p.viewports = map[string]discussionViewport{}
@@ -796,7 +912,7 @@ func (p *panel) update(m map[string]any) {
 		p.switchDraft()
 		if typ == "stopped" {
 			p.ready = false
-			p.issue = "本地协作服务已退出，请重新打开 Together"
+			p.issue = "本地连接已退出。请确认 Node.js 22+ 并重新打开面板"
 		}
 		p.render(true)
 	}
@@ -888,9 +1004,9 @@ func (p *panel) refresh() {
 		p.cvs.calibrate()
 	}
 	st := p.currentStatusBar()
-	if st.Text != p.lastStatus {
-		setText(p.controls[statusID], st.Text)
-		p.lastStatus = st.Text
+	if winText := statusWindowText(st, p.inviteIssue); winText != p.lastStatus {
+		setText(p.controls[statusID], winText)
+		p.lastStatus = winText
 	}
 	drawSig := fmt.Sprintf("%+v", st)
 	if drawSig != p.statusDrawSig {
@@ -929,7 +1045,7 @@ func (p *panel) refresh() {
 		enabled(p.controls[alignID], !p.spectator && !p.closed && !p.leaving)
 		invalidate(p.controls[alignID])
 		active := !p.closed && !p.leaving
-		enabled(p.controls[sendID], active && p.pending == nil && strings.TrimSpace(getText(p.controls[draftID])) != "" && (p.tab != "comments" || p.thread > 0 || p.replyTarget > 0 || len(p.selected) > 0 || p.point != nil))
+		enabled(p.controls[sendID], sendButtonEnabled(p.composerGate()))
 		enabled(p.controls[reactionID], active)
 		enabled(p.controls[leaveID], !p.leaving)
 		bs := computeBottomStack(client(p.h).R, client(p.h).B, p.tab, p.thread, p.replyTarget, p.activityLineText() != "", dpi)
@@ -943,9 +1059,11 @@ func (p *panel) refresh() {
 		}
 		p.layoutFeedback()
 		show(p.controls[emptyID], false)
-		emptyKey := fmt.Sprintf("%v/%v/%v/%d", p.stateLoaded, p.spectator, p.cvs.available, len(p.display))
+		canvasOK := p.cvs != nil && p.cvs.available
+		emptyKey := fmt.Sprintf("%s/%d/%v/%v/%v/%d", p.tab, p.thread, p.stateLoaded, p.spectator, canvasOK, len(p.display))
 		if emptyKey != p.lastEmptyKey {
 			p.lastEmptyKey = emptyKey
+			p.emptySince = time.Now()
 			invalidate(p.controls[listID])
 		}
 	} else {
@@ -983,7 +1101,9 @@ func (p *panel) render(force bool) {
 		show(win, false)
 	}
 	if !p.joined {
-		loc(titleID, gap, dpi(20), full, dpi(38))
+		ll := lobbyLayout(w, p.joining, p.busy, p.inviteIssue != "", dpi)
+		place := func(id int, r tasteRect) { loc(id, r.L, r.T, max(dpi(1), r.R-r.L), max(dpi(1), r.B-r.T)) }
+		place(titleID, ll.Title)
 		if p.hotbox {
 			p.text(titleID, "Together · Hotbox v6")
 		} else {
@@ -991,29 +1111,31 @@ func (p *panel) render(force bool) {
 		}
 		send(p.controls[titleID], 0x30, headingFont, 1)
 		send(p.controls[onlineCountID], 0x30, smallFont, 1)
-		loc(joinID, gap, dpi(74), dpi(64), dpi(32))
-		loc(createID, gap+dpi(84), dpi(74), dpi(64), dpi(32))
-		loc(nameLabel, gap, dpi(124), full, dpi(20))
-		loc(nameID, gap+dpi(4), dpi(154), full-dpi(8), dpi(22))
-		y := dpi(202)
+		place(joinID, ll.Join)
+		place(createID, ll.Create)
+		place(nameLabel, ll.NameLabel)
+		place(nameID, ll.NameEdit)
 		if p.joining {
-			loc(tokenLabel, gap, y, full, dpi(20))
-			loc(tokenID, gap+dpi(4), y+dpi(30), full-dpi(8), dpi(22))
-			y += dpi(78)
+			place(tokenLabel, ll.TokenLabel)
+			place(tokenID, ll.TokenEdit)
+		}
+		if p.inviteIssue != "" {
+			p.text(lobbyInviteErrID, p.inviteIssue)
+			place(lobbyInviteErrID, ll.InviteErr)
 		}
 		help := "创建房间会分享当前文档的副本。把 10 位令牌发给协作者即可。"
 		if p.joining {
 			help = "打开 Affinity，粘贴令牌后将自动下载并打开房主的文档副本。"
 		}
 		p.text(lobbyHelpID, help)
-		loc(lobbyHelpID, gap, y, full, dpi(42))
-		y += dpi(56)
+		place(lobbyHelpID, ll.Help)
 		if p.joining {
 			p.text(submitID, "加入房间")
 		} else {
 			p.text(submitID, "创建房间")
 		}
-		loc(submitID, gap, y, full, dpi(34))
+		place(submitID, ll.Submit)
+		show(p.controls[submitID], !p.busy)
 		p.layoutLobbyStatus(w)
 	} else {
 		p.syncTitle()
@@ -1042,15 +1164,35 @@ func (p *panel) render(force bool) {
 				}
 			}
 			p.text(backID, "‹  "+rootLabel)
-			loc(backID, dpi(8), dpi(96), w-dpi(16), dpi(36))
+			loc(backID, dpi(8), dpi(96), w-dpi(16), dpi(38))
 		} else {
-			loc(commentsID, gap, dpi(96), dpi(36), dpi(34))
-			loc(chatID, gap+dpi(44), dpi(96), dpi(36), dpi(34))
-			loc(activityID, gap+dpi(88), dpi(96), dpi(36), dpi(34))
+			loc(commentsID, gap, dpi(96), dpi(42), dpi(38))
+			loc(chatID, gap+dpi(46), dpi(96), dpi(42), dpi(38))
+			loc(activityID, gap+dpi(92), dpi(96), dpi(42), dpi(38))
 		}
 		bs := computeBottomStack(w, h, p.tab, p.thread, p.replyTarget, p.activityLineText() != "", dpi)
+		fb := p.fallbackBannerSpec()
+		listBottom := bs.ListBottom
+		if fb.Visible {
+			fbl := fallbackBannerLayout(w, bs.ListBottom, fb, dpi)
+			listBottom = fbl.Box.T - dpi(2)
+			move(p.controls[fallbackTextID], fbl.Text.L, fbl.Text.T, max(dpi(1), fbl.Text.R-fbl.Text.L), max(dpi(1), fbl.Text.B-fbl.Text.T))
+			p.text(fallbackTextID, fb.Text)
+			move(p.controls[fallbackPickID], fbl.Pick.L, fbl.Pick.T, max(dpi(1), fbl.Pick.R-fbl.Pick.L), max(dpi(1), fbl.Pick.B-fbl.Pick.T))
+			p.text(fallbackPickID, fb.PickLabel)
+			enabled(p.controls[fallbackPickID], fb.CanPick)
+			move(p.controls[fallbackChatID], fbl.Chat.L, fbl.Chat.T, max(dpi(1), fbl.Chat.R-fbl.Chat.L), max(dpi(1), fbl.Chat.B-fbl.Chat.T))
+			p.text(fallbackChatID, fb.SwitchLabel)
+			show(p.controls[fallbackTextID], true)
+			show(p.controls[fallbackPickID], true)
+			show(p.controls[fallbackChatID], true)
+		} else {
+			show(p.controls[fallbackTextID], false)
+			show(p.controls[fallbackPickID], false)
+			show(p.controls[fallbackChatID], false)
+		}
 		listTop := dpi(134)
-		loc(listID, 0, listTop, w, max(dpi(40), bs.ListBottom-listTop-dpi(2)))
+		loc(listID, 0, listTop, w, max(dpi(40), listBottom-listTop-dpi(2)))
 		show(p.controls[emptyID], false)
 		p.layoutStatusRowControls(bs.Status)
 		hasActivityRow := bs.Activity.R > bs.Activity.L && !p.historyOpen
@@ -1083,37 +1225,17 @@ func (p *panel) refreshList(force bool) {
 	if !p.joined {
 		return
 	}
-	view := []map[string]any{}
-	src := p.entries
-	if p.tab == "activity" {
-		src = p.feed
-	}
+	view := discussionViewFor(p.tab, p.thread, p.entries)
 	var key strings.Builder
 	canvasOK := p.cvs != nil && p.cvs.available
 	fmt.Fprintf(&key, "%s/%d/r%d/%v/%v/%v/", p.tab, p.thread, p.replyTarget, p.stateLoaded, p.spectator, canvasOK)
-	for _, e := range src {
-		kind := str(e, "kind")
-		match := p.thread > 0 && (num(e, "id") == p.thread || kind == "reply" && num(e, "rootId") == p.thread) || p.thread == 0 && (p.tab == "activity" && kind == "event" || p.tab == "chat" && kind == "chat" || p.tab == "comments" && kind == "comment")
-		if match {
-			view = append(view, e)
-			mineSig := ""
-			for _, rr := range p.effectiveReactions(e) {
-				mineSig += fmt.Sprintf("%s:%d:%v;", str(rr, "emoji"), num(rr, "count"), yes(rr, "mine"))
-			}
-			fmt.Fprintf(&key, "%d:%s:%s|%s\n", num(e, "id"), p.rowText(e), p.entrySummary(e), mineSig)
+	for _, e := range view {
+		mineSig := ""
+		for _, rr := range p.effectiveReactions(e) {
+			mineSig += fmt.Sprintf("%s:%d:%v;", str(rr, "emoji"), num(rr, "count"), yes(rr, "mine"))
 		}
-	}
-	if p.thread == 0 && p.tab == "comments" {
-		latest := func(e map[string]any) int {
-			last := num(e, "id")
-			for _, entry := range p.entries {
-				if num(entry, "rootId") == num(e, "id") {
-					last = max(last, num(entry, "id"))
-				}
-			}
-			return last
-		}
-		sort.SliceStable(view, func(i, j int) bool { return latest(view[i]) > latest(view[j]) })
+		unread := p.thread == 0 && ((p.tab == "chat" && str(e, "kind") == "chat") || p.tab == "comments") && p.unread(num(e, "id"))
+		fmt.Fprintf(&key, "%d:%s:%s|%s|u%v\n", num(e, "id"), p.rowText(e), p.entrySummary(e), mineSig, unread)
 	}
 	if !force && key.String() == p.lastView {
 		return
@@ -1298,6 +1420,17 @@ func (p *panel) drawItem(d *uiDraw) {
 		})
 		return
 	}
+	if id == fallbackPickID || id == fallbackChatID {
+		fill(dc, r, cRaised)
+		fg := cAccentText
+		if id == fallbackPickID && d.State&4 != 0 {
+			fg = cMuted
+		} else if d.State&1 != 0 {
+			fg = cInk
+		}
+		label(dc, getText(d.Window), &r, smallFont, fg, 0x25)
+		return
+	}
 	if id == reactionID {
 		fill(dc, r, bg)
 		roundedBorder(dc, r, cCoralSoft, cCoralSoft, dpi(11), dpi(1))
@@ -1440,14 +1573,83 @@ func fgForSend(dis bool) uint32 {
 	return cInk
 }
 
+func setPerMonitorDPIAware() {
+	if proc := ui32.NewProc("SetProcessDpiAwarenessContext"); proc.Find() == nil {
+		if ctx, _, _ := proc.Call(^uintptr(3)); ctx != 0 { // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
+			return
+		}
+	}
+	shcore := syscall.NewLazyDLL("shcore.dll")
+	if proc := shcore.NewProc("SetProcessDpiAwareness"); proc.Find() == nil {
+		if r, _, _ := proc.Call(2); r == 0 { // PROCESS_PER_MONITOR_DPI_AWARE
+			return
+		}
+	}
+	ui32.NewProc("SetProcessDPIAware").Call()
+}
+
+func rebuildPanelFonts() {
+	del := gdi.NewProc("DeleteObject")
+	old := []uintptr{panelFont, panelBoldFont, smallFont, smallBoldFont, microFont, headingFont, titleFont, roomTitleFont}
+	panelFont = makeFont(13, 400)
+	panelBoldFont = makeFont(13, 600)
+	smallFont = makeFont(11, 400)
+	smallBoldFont = makeFont(12, 600)
+	microFont = makeFont(10, 400)
+	headingFont = makeFont(25, 600)
+	titleFont = makeFont(15, 600)
+	roomTitleFont = makeFont(15, 600)
+	for _, f := range old {
+		if f != 0 {
+			del.Call(f)
+		}
+	}
+	// Re-apply fonts to live controls; keep the per-control roles set in init/render.
+	for id, ctrl := range ui.controls {
+		if ctrl == 0 {
+			continue
+		}
+		f := panelFont
+		switch id {
+		case titleID:
+			f = headingFont
+		case onlineCountID, replyCancelID, typingID:
+			f = smallFont
+		}
+		send(ctrl, 0x30, f, 1)
+	}
+}
+
+// applyPanelDPIChange mirrors AppKit per-monitor rescaling on WM_DPICHANGED:
+// rescale unitScale, rebuild GDI fonts, resize to the OS-suggested rect, re-layout.
+func applyPanelDPIChange(h uintptr, rawDPI int32, suggestedRect uintptr) {
+	next := normalizeDPI(rawDPI)
+	if next != unitScale {
+		unitScale = next
+		rebuildPanelFonts()
+	}
+	if suggestedRect != 0 {
+		r := (*uiRect)(unsafe.Pointer(suggestedRect))
+		ui32.NewProc("SetWindowPos").Call(h, 0, canI(r.L), canI(r.T), canI(r.R-r.L), canI(r.B-r.T), 0x14)
+	}
+	if ui.controls[submitID] != 0 {
+		ui.render(true)
+	}
+	invalidate(h)
+}
+
 func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	switch msg {
 	case 0x1a: // WM_SETTINGCHANGE
 		ui.readMotionPreference()
-	case 0x24: // window minimum in physical pixels
+	case 0x2e0: // WM_DPICHANGED (HIWORD(wParam)=dpiY, lParam=suggested RECT)
+		applyPanelDPIChange(h, int32(int16((w>>16)&0xffff)), l)
+		return 0
+	case 0x24: // window minimum in physical pixels (Mac window.minSize 310x450)
 		mm := (*[10]int32)(unsafe.Pointer(l))
-		mm[6] = dpi(326)
-		mm[7] = dpi(490)
+		minW, minH := panelWindowMinLogicalSize()
+		mm[6] = dpi(minW)
+		mm[7] = dpi(minH)
 		return 0
 	case 5:
 		if ui.controls[submitID] != 0 {
@@ -1465,6 +1667,11 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 				if id == draftID {
 					ui.drafts[ui.key()] = getText(ui.controls[id])
 				}
+				if id == tokenID && ui.inviteIssue != "" {
+					ui.inviteIssue = ""
+					ui.render(true)
+					return 0
+				}
 				if !ui.joined {
 					ui.issue = ""
 				}
@@ -1478,7 +1685,7 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			}
 			return 0
 		}
-		if code == 0 && id >= titleID && id <= statusAlignID {
+		if code == 0 && (id >= titleID && id <= statusAlignID || id == fallbackPickID || id == fallbackChatID) {
 			ui.action(id)
 			return 0
 		}
@@ -1489,6 +1696,7 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		return 0
 	case 0x113:
 		if ui.cvs != nil {
+			ui.cvs.reduceMotion = ui.reduceMotion
 			ui.cvs.tick()
 			ui.refresh()
 			for _, started := range ui.arrivals {
@@ -1507,6 +1715,9 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 				invalidate(ui.controls[statusID])
 			}
 		}
+		if len(ui.display) == 0 && ui.joined && time.Since(ui.emptySince) < 350*time.Millisecond {
+			invalidate(ui.controls[listID])
+		}
 		return 0
 	case 0xf: // WM_PAINT: draw structural dividers and rounded input fields matching Mac
 		ps := struct {
@@ -1520,31 +1731,40 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		c := client(h)
 		fill(dc, c, bg)
 		if !ui.joined {
+			ll := lobbyLayout(c.R, ui.joining, ui.busy, ui.inviteIssue != "", dpi)
 			gap := dpi(20)
-			full := c.R - 2*gap
-			fill(dc, uiRect{gap, dpi(106), c.R - gap, dpi(107)}, dividerBg)
+			fill(dc, uiRect{gap, ll.DividerY, c.R - gap, ll.DividerY + dpi(1)}, dividerBg)
 			focus, _, _ := ui32.NewProc("GetFocus").Call()
-			drawField := func(ctrl uintptr, y int32) {
-				box := uiRect{gap, y, gap + full, y + dpi(30)}
+			drawField := func(ctrl uintptr, r tasteRect) {
+				box := uiRect{r.L, r.T, r.R, r.B}
 				border := fieldEdge
 				bw := dpi(1)
 				if focus == ctrl {
 					border = accent
+					bw = dpi(2) // PanelGeometry RoomField focused lineWidth 2
 				}
 				roundedBorder(dc, box, inputBg, border, dpi(8), bw)
 			}
-			drawField(ui.controls[nameID], dpi(150))
+			drawField(ui.controls[nameID], ll.NameBox)
 			if ui.joining {
-				drawField(ui.controls[tokenID], dpi(228))
+				drawField(ui.controls[tokenID], ll.TokenBox)
 			}
 		} else {
 			// Divider between room header and tabs/detail bar
 			fill(dc, uiRect{0, dpi(94), c.R, dpi(95)}, dividerBg)
 			// Divider below tabs/detail bar
-			fill(dc, uiRect{0, dpi(132), c.R, dpi(133)}, dividerBg)
+			fill(dc, uiRect{0, dpi(133), c.R, dpi(134)}, dividerBg)
 			// Bottom stack: divider at list bottom, capsule input, bound-reply chip.
 			bs := computeBottomStack(c.R, c.B, ui.tab, ui.thread, ui.replyTarget, ui.activityLineText() != "", dpi)
-			fill(dc, uiRect{0, bs.ListBottom, c.R, bs.ListBottom + dpi(1)}, dividerBg)
+			listBottom := bs.ListBottom
+			fb := ui.fallbackBannerSpec()
+			if fb.Visible {
+				fbl := fallbackBannerLayout(c.R, bs.ListBottom, fb, dpi)
+				listBottom = fbl.Box.T - dpi(2)
+				box := uiRect{fbl.Box.L, fbl.Box.T, fbl.Box.R, fbl.Box.B}
+				roundedBorder(dc, box, cRaised, cHairline, dpi(10), dpi(1))
+			}
+			fill(dc, uiRect{0, listBottom, c.R, listBottom + dpi(1)}, dividerBg)
 			if ui.tab != "activity" {
 				cb := bs.Composer.Capsule
 				capsule := uiRect{cb.L, cb.T, cb.R, cb.B}
@@ -1558,9 +1778,28 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 				if bs.ReplyStrip.R > bs.ReplyStrip.L {
 					rs := bs.ReplyStrip
 					strip := uiRect{rs.L, rs.T, rs.R, rs.B}
-					roundedBorder(dc, strip, chipMineBg, accent, (rs.B-rs.T)/2, dpi(1))
-					tr := uiRect{bs.ReplyText.L, bs.ReplyText.T, bs.ReplyText.R, bs.ReplyText.B}
-					label(dc, replyBoundChipText(ui.replyTarget, ui.replyAuthorName()), &tr, smallFont, accent, 0x24)
+					roundedBorder(dc, strip, chipMineBg, cHairline, dpi(10), dpi(1))
+					sy := (strip.T + strip.B) / 2
+					ir := uiRect{strip.L + dpi(10), sy - dpi(6), strip.L + dpi(22), sy + dpi(6)}
+					drawKubaiOr(dc, "corner-up-left", "accent", ir, func() {
+						label(dc, "↩", &ir, smallFont, cAccentText, 0x25)
+					})
+					var target map[string]any
+					for _, e := range ui.entries {
+						if num(e, "id") == ui.replyTarget {
+							target = e
+							break
+						}
+					}
+					title, snip := replyBannerLine(str(target, "name"), str(target, "body"))
+					rightLimit := max(strip.L+dpi(30), bs.Cancel.L-dpi(4))
+					tw := captionWidthWithFont(dc, title, smallBoldFont)
+					titleR := uiRect{strip.L + dpi(28), strip.T, min(rightLimit, strip.L+dpi(28)+tw+dpi(4)), strip.B}
+					label(dc, title, &titleR, smallBoldFont, cInk, 0x24|0x8000)
+					snipR := uiRect{min(titleR.R+dpi(4), rightLimit), strip.T, rightLimit, strip.B}
+					if snipR.R > snipR.L {
+						label(dc, snip, &snipR, smallFont, cSecondary, 0x24|0x8000)
+					}
 				}
 			}
 		}
@@ -1589,6 +1828,9 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		if l == ui.controls[historySurfaceID] || l == ui.controls[historyTitleID] || l == ui.controls[infoSurfaceID] || l == ui.controls[infoTextID] || l == ui.controls[historyListID] {
 			color = fieldBg
 		}
+		if l == ui.controls[fallbackTextID] {
+			color = cRaised
+		}
 		if msg == 0x133 {
 			color = inputBg
 		}
@@ -1601,9 +1843,9 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		}
 		gdi.NewProc("SetBkColor").Call(w, uintptr(color))
 		textColor := ink
-		if l == ui.controls[statusID] && (ui.issue != "" || ui.errors[ui.key()] != "") {
+		if l == ui.controls[lobbyInviteErrID] {
 			textColor = cCoralInk
-		} else if l == ui.controls[statusID] && ui.spectator {
+		} else if l == ui.controls[statusID] && (ui.issue != "" || ui.errors[ui.key()] != "") {
 			textColor = cAccentText
 		} else if l == ui.controls[onlineCountID] || l == ui.controls[typingID] {
 			textColor = cSecondary
@@ -1635,13 +1877,11 @@ func main() {
 		return
 	}
 	runtime.LockOSThread()
-	ui32.NewProc("SetProcessDPIAware").Call()
+	setPerMonitorDPIAware()
 	dc, _, _ := ui32.NewProc("GetDC").Call(0)
 	v, _, _ := gdi.NewProc("GetDeviceCaps").Call(dc, 88)
 	ui32.NewProc("ReleaseDC").Call(0, dc)
-	if v >= 96 && v <= 480 {
-		unitScale = int32(v)
-	}
+	unitScale = normalizeDPI(int32(v))
 	appInstance, _, _ = kernel.NewProc("GetModuleHandleW").Call(0)
 	cursor, _, _ := ui32.NewProc("LoadCursorW").Call(0, 32512)
 	wc := uiClass{Proc: syscall.NewCallback(panelProc), Instance: appInstance, Cursor: cursor, Background: brush(bg), Name: ptr("AffinityTogetherPanel")}
@@ -1654,10 +1894,17 @@ func main() {
 	microFont = makeFont(10, 400)
 	headingFont = makeFont(25, 600)
 	titleFont = makeFont(15, 600)
-	roomTitleFont = makeFont(17, 600)
-	ui.h, _, _ = createWnd.Call(0x8, addr(wc.Name), addr(ptr("Affinity Together")), 0x02cf0000, 0x80000000, 0x80000000, signed(dpi(366)), signed(dpi(610)), 0, 0, appInstance, 0)
+	roomTitleFont = makeFont(15, 600)
+	initW, initH := panelWindowInitialLogicalSize()
+	ui.h, _, _ = createWnd.Call(0x8, addr(wc.Name), addr(ptr("Affinity Together")), 0x02cf0000, 0x80000000, 0x80000000, signed(dpi(initW)), signed(dpi(initH)), 0, 0, appInstance, 0)
 	if ui.h == 0 {
 		return
+	}
+	if proc := ui32.NewProc("GetDpiForWindow"); proc.Find() == nil {
+		if winDPI, _, _ := proc.Call(ui.h); winDPI != 0 && normalizeDPI(int32(winDPI)) != unitScale {
+			unitScale = normalizeDPI(int32(winDPI))
+			rebuildPanelFonts()
+		}
 	}
 	dark := int32(0)
 	dwm := syscall.NewLazyDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
@@ -1680,27 +1927,51 @@ func main() {
 			continue
 		}
 		if m.ID == 0x100 && m.W == 27 {
-			if ui.infoOpen {
+			f, _, _ := ui32.NewProc("GetFocus").Call()
+			imeBusy := f != 0 && imeComposing(f)
+			st := escStackState{
+				IMEComposing: imeBusy, FocusedNotice: ui.focusedNoticeIndex() >= 0,
+				InfoOpen: ui.infoOpen, HistoryOpen: ui.historyOpen,
+				ReplyTarget: ui.replyTarget, Thread: ui.thread,
+			}
+			act := escAction(st)
+			switch act {
+			case "dismiss-notice":
+				idx := ui.focusedNoticeIndex()
+				cards := ui.inbox.cards()
+				if idx >= 0 && idx < len(cards) {
+					ui.inbox.dismiss(cards[idx].id)
+					ui.layoutFeedback()
+				}
+				continue
+			case "close-info":
 				ui.infoOpen = false
 				ui.layoutFeedback()
 				continue
-			}
-			if ui.historyOpen {
+			case "close-history":
 				ui.historyOpen = false
 				ui.layoutFeedback()
 				continue
-			}
-			if ui.replyTarget > 0 {
+			case "cancel-inline-reply":
 				ui.clearInlineReply()
 				continue
-			}
-			if ui.thread > 0 {
+			case "back-thread":
 				ui.action(backID)
+				continue
+			case "ime-cancel":
+				// Deliver Esc straight to the IME/focus window; IsDialogMessageW must not eat it.
+				ui32.NewProc("TranslateMessage").Call(addr(&m))
+				ui32.NewProc("DispatchMessageW").Call(addr(&m))
 				continue
 			}
 		}
 		if m.ID == 0x100 && m.W == 13 {
 			f, _, _ := ui32.NewProc("GetFocus").Call()
+			if f != 0 && imeComposing(f) {
+				ui32.NewProc("TranslateMessage").Call(addr(&m))
+				ui32.NewProc("DispatchMessageW").Call(addr(&m))
+				continue
+			}
 			if f == ui.controls[draftID] {
 				ui.action(sendID)
 				continue

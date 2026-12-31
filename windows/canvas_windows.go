@@ -93,7 +93,7 @@ func canRGB(r, g, b uint32) uintptr { return uintptr(r | g<<8 | b<<16) }
 func canColor(s string) uintptr {
 	var r, g, b uint32
 	if _, e := fmt.Sscanf(s, "#%02x%02x%02x", &r, &g, &b); e != nil {
-		return canRGB(120, 98, 244)
+		return canRGB(0x71, 0x63, 0xDB)
 	}
 	return canRGB(r, g, b)
 }
@@ -190,6 +190,7 @@ type canActivity struct {
 	text           string
 	active         bool
 	changed, ended time.Time
+	exitAlpha      float64
 }
 type canvas struct {
 	send                  func(map[string]any)
@@ -234,13 +235,21 @@ type canvas struct {
 	tipWarmUntil          time.Time
 	tipLeft, tipAbove     bool
 	// A synthetic QA host is allowed only by explicit setup in a test executable.
-	panel  uintptr
-	qaHost uintptr
-	qaNow  time.Time
+	panel        uintptr
+	qaHost       uintptr
+	qaNow        time.Time
+	reduceMotion bool
+	previewBodyH int32
+}
+
+func canvasSystemReduceMotion() bool {
+	var animations uint32
+	ok, _, _ := canSystemParameters.Call(0x1042, 0, uintptr(unsafe.Pointer(&animations)), 0)
+	return ok != 0 && animations == 0
 }
 
 func newCanvas(send func(map[string]any), openThread func(int), pointSelected func(float64, float64)) *canvas {
-	c := &canvas{send: send, openThread: openThread, pointSelected: pointSelected, pins: map[int]uintptr{}, activities: map[string]canActivity{}, hint: "请对齐 Affinity 画布", activityWindows: map[string]uintptr{}}
+	c := &canvas{send: send, openThread: openThread, pointSelected: pointSelected, pins: map[int]uintptr{}, activities: map[string]canActivity{}, hint: "画布尚未对齐", activityWindows: map[string]uintptr{}, reduceMotion: canvasSystemReduceMotion()}
 	if c.send == nil {
 		c.send = func(map[string]any) {}
 	}
@@ -297,7 +306,7 @@ func (c *canvas) update(m map[string]any) {
 		c.dirty = true
 	case "left":
 		c.room = false
-		c.reset("请对齐 Affinity 画布")
+		c.reset("画布尚未对齐")
 		c.peers = nil
 		c.marks = nil
 		c.activities = map[string]canActivity{}
@@ -321,6 +330,7 @@ func (c *canvas) update(m map[string]any) {
 				old.active = true
 				old.ended = time.Time{}
 			} else if old.active {
+				old.exitAlpha = feedbackLifeAlpha(now.Sub(old.changed).Seconds(), 0, 0, false, 1, "activity", c.reduceMotion)
 				old.active = false
 				old.ended = now
 			}
@@ -464,7 +474,7 @@ func (c *canvas) reset(hint string) {
 	c.place = false
 	c.hint = hint
 }
-func (c *canvas) close() { canStopMonitor(c); c.room = false; c.reset("请对齐 Affinity 画布") }
+func (c *canvas) close() { canStopMonitor(c); c.room = false; c.reset("画布尚未对齐") }
 func (c *canvas) calibrate() {
 	c.reset("请在 Affinity 跨页上依次点两个对角，Esc 取消")
 	if !c.room || !c.available {
@@ -855,20 +865,28 @@ func (c *canvas) layoutPins(p canPoint) {
 	}
 	canWindows[c.preview] = canWindow{c, "preview", hover}
 	pin := canWindowRect(c.pins[hover])
-	minimumHeight := int32(144)
-	if canNumber(comment, "replyCount") > 0 {
-		minimumHeight = 168
+	replyCount := int32(canNumber(comment, "replyCount"))
+	minimumHeight := int32(104)
+	if replyCount > 0 {
+		minimumHeight = 128
 	}
 	room := c.safeRoom(canPoint{pin.L + 4, pin.B - 4}, 96, minimumHeight)
-	if !room.valid() {
+	if !room.valid() || room.width() < 96 {
 		canHide(c.preview)
 		return
 	}
 	width := min(int32(320), room.width())
-	height := int32(168)
-	if canNumber(comment, "replyCount") == 0 {
-		height = 144
+	measuredBodyH := int32(20)
+	if dc, _, _ := canGetDC.Call(c.preview); dc != 0 {
+		measuredBodyH = canMeasure(dc, canString(comment, "body"), max(int32(1), width-24), 13)
+		canReleaseDC.Call(c.preview, dc)
 	}
+	_, height, bodyH := previewCardSize(measuredBodyH, replyCount, room.width(), room.height())
+	if height < 60 {
+		canHide(c.preview)
+		return
+	}
+	c.previewBodyH = bodyH
 	// Choose among 8 placements around the pin inside room while avoiding overlapping the pin.
 	canPlaceNear := func(source canRect, w, h int32, room canRect, gap int32) canRect {
 		w, h = min(w, room.width()), min(h, room.height())
@@ -881,8 +899,8 @@ func (c *canvas) layoutPins(p canPoint) {
 			{source.R - w, source.T - h - gap},
 			{source.L, source.B + gap},
 			{source.R - w, source.B + gap},
-			{source.R + gap, (source.T+source.B-h)/2},
-			{source.L - w - gap, (source.T+source.B-h)/2},
+			{source.R + gap, (source.T + source.B - h) / 2},
+			{source.L - w - gap, (source.T + source.B - h) / 2},
 			{source.R + gap, source.T - h - gap},
 			{source.L - w - gap, source.B + gap},
 		}
@@ -904,14 +922,14 @@ func (c *canvas) layoutPins(p canPoint) {
 		return best
 	}
 	target := canPlaceNear(pin, width, height, room, 8)
-	elapsed := now.Sub(c.hoverSince.Add(220*time.Millisecond)).Seconds() / 0.14
-	elapsed = math.Max(0, math.Min(1, elapsed))
-	ease := easeOutCubic(elapsed)
+	elapsedSec := now.Sub(c.hoverSince.Add(220 * time.Millisecond)).Seconds()
+	alpha, dy, _ := previewEntranceSample(elapsedSec, c.reduceMotion)
 	actual := target
-	actual.T += int32(math.Round((1 - ease) * 4))
+	actual.T += int32(math.Round(dy))
 	c.previewFrame = target
 	canFrame(c.preview, actual)
-	canLayered.Call(c.preview, canKeyColor, uintptr(math.Min(255, 255*math.Min(1, elapsed/0.72))), 3)
+	alphaByte := uintptr(math.Max(0, math.Min(255, math.Round(255*alpha))))
+	canLayered.Call(c.preview, canKeyColor, alphaByte, 3)
 	canInvalidate.Call(c.preview, 0, 0)
 }
 func canPeople(m map[string]any) []map[string]any {
@@ -986,19 +1004,23 @@ func canTag(dc uintptr, text string, x, y int32, color uintptr, room canRect) ca
 	width := min(min(room.width(), int32(176)), max(int32(28), measured+16))
 	r := canInside(canRect{x, y, x + width, y + 20}, room)
 	canShape(dc, r, color, 4, false)
-	canTextWeight(dc, text, canRect{r.L + 8, r.T, r.R - 8, r.B}, 11, 600, canRGB(255, 255, 255), 0x24|0x8000)
+	ink := uintptr(macAvatarInkColor(uint32(color)))
+	canTextWeight(dc, text, canRect{r.L + 8, r.T, r.R - 8, r.B}, 11, 600, ink, 0x24|0x8000)
 	return r
 }
 func canAvatar(dc uintptr, p map[string]any, x, y, side int32) {
 	r := canRect{x, y, x + side, y + side}
-	canShape(dc, canRect{x - 1, y - 1, x + side + 1, y + side + 1}, canRGB(255, 255, 255), 0, true)
-	canShape(dc, r, canColor(canString(p, "color")), 0, true)
+	memberColor := canColor(canString(p, "color"))
+	canShape(dc, canRect{x - 1, y - 1, x + side + 1, y + side + 1}, uintptr(cSurface), 0, true)
+	canShape(dc, r, memberColor, 0, true)
 	name := []rune(canString(p, "name"))
 	initial := "?"
 	if len(name) > 0 {
 		initial = strings.ToUpper(string(name[0]))
 	}
-	canTextWeight(dc, initial, r, side/2, 600, canRGB(255, 255, 255), 0x20|0x4|0x1)
+	inkColor := uintptr(macAvatarInkColor(uint32(memberColor)))
+	fontPx := max(int32(8), int32(float64(side)*0.45))
+	canTextWeight(dc, initial, r, fontPx, 600, inkColor, 0x20|0x4|0x1)
 }
 func canSurface(dc uintptr, r canRect, color uintptr, radius int32) {
 	canShape(dc, r, color, radius, false)
@@ -1033,8 +1055,10 @@ func (c *canvas) paint(hwnd, dc uintptr, item canWindow) {
 		return
 	}
 	if item.kind == "tooltip" {
-		canShape(dc, room, canRGB(45, 47, 48), 12, false)
-		canText(dc, c.tipText, canRect{room.L + 8, room.T + 4, room.R - 8, room.B - 4}, 11, canRGB(239, 240, 239), 0x10|0x2000)
+		// Mac Overlay toolTip: light surface bubble, hairline border, ink text.
+		canShape(dc, room, uintptr(cHairline), 16, false)
+		canShape(dc, room.inset(1), uintptr(cSurface), 15, false)
+		canText(dc, c.tipText, canRect{room.L + 8, room.T + 4, room.R - 8, room.B - 4}, 11, uintptr(cInk), 0x10|0x2000)
 		return
 	}
 	var m map[string]any
@@ -1047,54 +1071,55 @@ func (c *canvas) paint(hwnd, dc uintptr, item canWindow) {
 	if m == nil {
 		return
 	}
-	active := item.comment == c.selected || (item.kind == "pin" && item.comment == c.hovered)
-	surface := canRGB(255, 255, 255)
-	border := canRGB(218, 222, 226)
-	fg := canRGB(31, 31, 31)
-	secondary := canRGB(108, 108, 112)
-	if active {
-		surface = canRGB(10, 153, 255)
-		border = canRGB(10, 153, 255)
-		fg = canRGB(255, 255, 255)
-		secondary = canRGB(226, 242, 255)
-	}
+	selected := item.comment == c.selected
+	emphasized := selected || (item.kind == "pin" && item.comment == c.hovered)
+	surfaceCol, borderCol := pinSurfaceTokens(emphasized)
+	_, _, fgCol, detailCol := previewSurfaceTokens(selected)
+	surface := uintptr(surfaceCol)
+	border := uintptr(borderCol)
+	fg := uintptr(fgCol)
+	secondary := uintptr(detailCol)
 	if item.kind == "pin" {
 		r := room.inset(4)
-		if active {
-			canSurface(dc, r, surface, 16)
-		} else {
-			canSurfaceFramed(dc, r, surface, border, 16)
-		}
+		// Mac commentSurface: capsule with bottom-left square anchor + hairline stroke.
+		canSurfaceFramed(dc, r, surface, border, r.height()/2)
 		for i, p := range canPeople(m) {
 			canAvatar(dc, p, r.L+4+int32(i)*20, r.T+4, 24)
 		}
 		return
 	}
-	canSurfaceFramed(dc, room, surface, border, 20)
+	// CommentPreviewSurface: 16pt continuous rounded rect, 1pt hairline border.
+	canShape(dc, room, border, 16, false)
+	canShape(dc, room.inset(1), surface, 15, false)
 	for i, p := range canPeople(m) {
 		canAvatar(dc, p, 12+int32(i)*28, 12, 24)
 	}
 	clock := canMessageTime(canNumber(m, "time"))
 	timeWidth := int32(0)
 	if room.width() >= 192 && clock != "" {
-		timeWidth = 72
-		canText(dc, clock, canRect{room.R - 12 - timeWidth, 40, room.R - 12, 60}, 11, secondary, 0x24|0x2)
+		timeWidth = 76
 	}
-	canTextWeight(dc, canString(m, "name"), canRect{12, 40, room.R - 12 - timeWidth, 60}, 12, 600, fg, 0x24|0x8000)
-	bodyBottom := room.B - 12
-	if int(canNumber(m, "replyCount")) > 0 {
-		bodyBottom = room.B - 32
+	bodyH := c.previewBodyH
+	if bodyH <= 0 {
+		bodyH = 20
 	}
-	canText(dc, canString(m, "body"), canRect{12, 64, room.R - 12, bodyBottom}, 13, fg, 0x10|0x8000|0x2000)
-	if n := int(canNumber(m, "replyCount")); n > 0 {
-		canText(dc, fmt.Sprintf("%d 条回复", n), canRect{12, room.B - 28, room.R - 12, room.B - 8}, 11, secondary, 0x24)
+	slots := previewTextSlotsFor(int32(room.width()), int32(room.height()), bodyH, canNumber(m, "replyCount") > 0, timeWidth)
+	if timeWidth > 0 {
+		cr := canRect(slots.Clock)
+		canText(dc, clock, cr, 11, secondary, 0x24|0x2)
+	}
+	canTextWeight(dc, canString(m, "name"), canRect(slots.Name), 12, 600, fg, 0x24|0x8000)
+	canText(dc, canString(m, "body"), canRect(slots.Body), 13, fg, 0x10|0x8000|0x2000)
+	if canNumber(m, "replyCount") > 0 {
+		n := int(canNumber(m, "replyCount"))
+		canText(dc, fmt.Sprintf("%d 条回复", n), canRect(slots.Replies), 11, secondary, 0x24)
 	}
 }
 func (c *canvas) paintInk(dc uintptr, room canRect) {
 	c.clippedTags = c.clippedTags[:0]
 	seen := map[canRect]int{}
 	for _, p := range c.peers {
-		if canString(p, "id") == c.me {
+		if !peerOverlayVisible(p, c.me) {
 			continue
 		}
 		name := canString(p, "name")
@@ -1123,12 +1148,12 @@ func (c *canvas) paintInk(dc uintptr, room canRect) {
 				canSelect.Call(dc, oldP)
 				canSelect.Call(dc, oldB)
 				canDelete.Call(pen)
-				canTag(dc, name, r.L, r.T-20-int32(n*20), color, room)
+				canTag(dc, editBoxTagLabel(name, group == 1), r.L, r.T-20-int32(n*20), color, room)
 			}
 		}
 	}
 	for _, p := range c.peers {
-		if canString(p, "id") == c.me {
+		if !peerOverlayVisible(p, c.me) {
 			continue
 		}
 		cursor := canMap(p["cursor"])
@@ -1183,8 +1208,10 @@ func (c *canvas) paintActivity(dc uintptr, room canRect, key string) {
 		return
 	}
 	activity := c.activities[canString(c.peers[index], "id")]
-	canShape(dc, room, canRGB(45, 47, 48), 4, false)
-	canText(dc, activity.text, canRect{room.L + 8, room.T + 4, room.R - 8, room.B - 4}, 11, canRGB(255, 255, 255), 0x10|0x2000|0x8000)
+	// Mac Overlay drawCursorLabels: surface bubble, hairline border, radius badge(4), ink text.
+	canShape(dc, room, uintptr(cHairline), 4, false)
+	canShape(dc, room.inset(1), uintptr(cSurface), 3, false)
+	canText(dc, activity.text, canRect{room.L + 8, room.T + 4, room.R - 8, room.B - 4}, 11, uintptr(cInk), 0x10|0x2000|0x8000)
 }
 
 func (c *canvas) layoutActivities() {
@@ -1202,13 +1229,16 @@ func (c *canvas) layoutActivities() {
 			if activity.ended.IsZero() {
 				continue
 			}
-			alpha = 1 - now.Sub(activity.ended).Seconds()/0.18
+			ea := activity.exitAlpha
+			if ea <= 0 {
+				ea = 1
+			}
+			alpha = feedbackLifeAlpha(now.Sub(activity.ended).Seconds(), 0, 0, true, ea, "activity", c.reduceMotion)
+		} else {
+			alpha = feedbackLifeAlpha(now.Sub(activity.changed).Seconds(), 0, 0, false, 1, "activity", c.reduceMotion)
 		}
 		if alpha <= 0 || cursor == nil || activity.text == "" || activity.text == "已加入" {
 			continue
-		}
-		if activity.active {
-			alpha = math.Min(1, now.Sub(activity.changed).Seconds()/0.18)
 		}
 		seen[id] = true
 		h := c.activityWindows[id]
@@ -1230,7 +1260,10 @@ func (c *canvas) layoutActivities() {
 		x := c.rect.L + int32(canNumber(cursor, "x")*float64(c.rect.width())) + 20
 		y := c.rect.T + int32(canNumber(cursor, "y")*float64(c.rect.height())) + 48
 		r := canInside(canRect{x, y, x + width, y + height}, safe)
-		offsetY := int32(math.Round(-4 * (1 - alpha)))
+		offsetY := int32(0)
+		if !c.reduceMotion {
+			offsetY = int32(math.Round(-motionOffsetPx("activity", false) * (1 - alpha)))
+		}
 		r.T += offsetY
 		r.B += offsetY
 		canFrame(h, r)

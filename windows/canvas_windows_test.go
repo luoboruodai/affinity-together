@@ -78,11 +78,18 @@ func TestCanvasPinHasLeftBottomAnchorAndTrueAuthors(t *testing.T) {
 	pixel := canGDI.NewProc("GetPixel")
 	lowerLeft, _, _ := pixel.Call(dc, 5, 34)
 	upperLeft, _, _ := pixel.Call(dc, 5, 5)
+	if lowerLeft != uintptr(cSurface) && lowerLeft != uintptr(cHairline) || upperLeft != canKeyColor {
+		t.Fatalf("pin anchor/colors must match Mac surface+hairline with left-bottom anchor, lower=%x upper=%x", lowerLeft, upperLeft)
+	}
+	// Active thread pin uses accentFill (sage #CDE098), never the old blue highlight.
+	c.selected = 12
+	c.paint(h, dc, canWindow{c, "pin", 12})
+	activePx, _, _ := pixel.Call(dc, 7, 33)
+	if activePx != uintptr(cAccentFill) {
+		t.Fatalf("active pin must fill accentFill, got %x want %x", activePx, uintptr(cAccentFill))
+	}
 	canSelect.Call(dc, old)
 	canDelete.Call(bitmap)
-	if lowerLeft != canRGB(255, 255, 255) && lowerLeft != canRGB(218, 222, 226) || upperLeft != canKeyColor {
-		t.Fatalf("pin anchor points in the wrong direction, lower=%x upper=%x", lowerLeft, upperLeft)
-	}
 	if len(canPeople(c.marks[0])) != 2 {
 		t.Fatal("thread participants collapsed")
 	}

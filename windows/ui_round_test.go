@@ -12,32 +12,32 @@ import (
 )
 
 func TestRoundStatusModelConnectedAlignedSpectatorAndIssue(t *testing.T) {
-	connected := computeStatusBar(statusInput{Joined: true, Ready: true, OnlineCount: 3})
+	connected := computeStatusBar(statusInput{Joined: true, Ready: true, StateLoaded: true, OnlineCount: 3})
 	if connected.Kind != "idle" || connected.Text != "已连接 · 3 人在线" || !connected.Dot {
 		t.Fatalf("unexpected connected status: %+v", connected)
 	}
-	aligned := computeStatusBar(statusInput{Joined: true, Ready: true, Aligned: true, OnlineCount: 2})
-	if aligned.Kind != "idle" || aligned.Text != "已对齐" {
+	aligned := computeStatusBar(statusInput{Joined: true, Ready: true, StateLoaded: true, Aligned: true, OnlineCount: 2})
+	if aligned.Kind != "idle" || aligned.Text != "已对齐 · 2 人在线" {
 		t.Fatalf("unexpected aligned status: %+v", aligned)
 	}
-	spec := computeStatusBar(statusInput{Joined: true, Ready: true, Spectator: true})
-	if spec.Kind != "idle" || spec.Text != "仅聊天" || spec.Icon != "eye" || !isKubaiIconName(spec.Icon) {
+	spec := computeStatusBar(statusInput{Joined: true, Ready: true, StateLoaded: true, Spectator: true})
+	if spec.Kind != "idle" || spec.Text != "仅聊天 · 文档不同" || spec.Icon != "message-circle" || !isKubaiIconName(spec.Icon) {
 		t.Fatalf("unexpected spectator status: %+v", spec)
 	}
-	paused := computeStatusBar(statusInput{Joined: true, Ready: true, PausedStatus: "文档已被房主暂停同步"})
+	paused := computeStatusBar(statusInput{Joined: true, Ready: true, StateLoaded: true, PausedStatus: "文档已被房主暂停同步"})
 	if paused.Kind != "issue" || !paused.ShowRecover || paused.RecoverLabel != "恢复" || paused.Icon != "circle-alert" ||
-		!strings.Contains(paused.Detail, "房主暂停同步") {
+		paused.Text != "画布同步已暂停" || !strings.Contains(paused.Detail, "房主暂停同步") {
 		t.Fatalf("paused status must offer coral recover row: %+v", paused)
 	}
-	issue := computeStatusBar(statusInput{Joined: true, Ready: true, Issue: "无法连接画布窗口，请切到 Affinity 后恢复同步连接"})
-	if issue.Kind != "issue" || !issue.ShowRecover || issue.Detail == "" || len([]rune(issue.Text)) > 20 {
-		t.Fatalf("issue status mapping wrong: %+v", issue)
+	issue := computeStatusBar(statusInput{Joined: true, Ready: true, StateLoaded: true, Issue: "无法写入文档到临时目录"})
+	if issue.Kind != "issue" || !issue.ShowRecover || issue.Detail == "" || issue.Text != "操作未完成" {
+		t.Fatalf("unmatched in-room error must map to 操作未完成 with detail: %+v", issue)
 	}
 	closed := computeStatusBar(statusInput{Joined: true, Closed: true})
-	if closed.Kind != "issue" || closed.ShowRecover {
-		t.Fatalf("closed room must not show recover button: %+v", closed)
+	if closed.Kind != "issue" || closed.ShowRecover || closed.Detail != "房主已结束这个房间。已有讨论仍可查看，离开房间后可加入新房间。" {
+		t.Fatalf("closed room must not show recover button and must use Mac detail: %+v", closed)
 	}
-	postErr := computeStatusBar(statusInput{Joined: true, PostError: "消息无效", PausedStatus: "paused"})
+	postErr := computeStatusBar(statusInput{Joined: true, StateLoaded: true, PostError: "消息无效", PausedStatus: "paused"})
 	if postErr.RecoverLabel != "重试" || !postErr.ShowRecover {
 		t.Fatalf("post failure should route to retry first: %+v", postErr)
 	}
@@ -80,8 +80,11 @@ func TestRoundStatusProgressCapsuleAndETA(t *testing.T) {
 	if got := formatStatusETA(59); got != "约 59 秒" {
 		t.Fatalf("eta 59: %q", got)
 	}
-	if got := formatStatusETA(3599); got != "约 59 分钟" {
-		t.Fatalf("eta 3599 must clamp to 59 minutes: %q", got)
+	if got := formatStatusETA(3599); got != "约 59 分 59 秒" {
+		t.Fatalf("eta 3599 must match Mac minutes+seconds format: %q", got)
+	}
+	if got := formatStatusETA(60); got != "约 1 分" {
+		t.Fatalf("eta 60 must match Mac whole-minute format: %q", got)
 	}
 	for _, scaleVal := range []int32{1, 2} {
 		scale := func(v int32) int32 { return v * scaleVal }
@@ -152,8 +155,12 @@ func TestRoundEmptyStateVariantsAndLayout(t *testing.T) {
 					if l.Primary.L < 0 || l.Primary.R > areaW {
 						t.Fatalf("%s primary escaped: %+v", tc.name, l.Primary)
 					}
-					if got := emptyStateActionAt((l.Primary.L+l.Primary.R)/2, (l.Primary.T+l.Primary.B)/2, l, s); got != s.PrimaryAction {
-						t.Fatalf("%s primary hit got %q want %q", tc.name, got, s.PrimaryAction)
+					wantPrimary := s.PrimaryAction
+					if !s.PrimaryEnabled {
+						wantPrimary = ""
+					}
+					if got := emptyStateActionAt((l.Primary.L+l.Primary.R)/2, (l.Primary.T+l.Primary.B)/2, l, s); got != wantPrimary {
+						t.Fatalf("%s primary hit got %q want %q (enabled=%v)", tc.name, got, wantPrimary, s.PrimaryEnabled)
 					}
 				}
 				if l.Secondary.R > l.Secondary.L {
@@ -169,7 +176,7 @@ func TestRoundEmptyStateVariantsAndLayout(t *testing.T) {
 					t.Fatalf("%s primary overlaps secondary: %+v", tc.name, l)
 				}
 				shifted := shiftEmptyLayout(l, scale(15), scale(23))
-				if s.PrimaryAction != "" {
+				if s.PrimaryAction != "" && s.PrimaryEnabled {
 					sl := shifted.Primary
 					if got := emptyStateActionAt((sl.L+sl.R)/2, (sl.T+sl.B)/2, shifted, s); got != s.PrimaryAction {
 						t.Fatalf("shifted layout hit mismatch: %q", got)
@@ -181,14 +188,14 @@ func TestRoundEmptyStateVariantsAndLayout(t *testing.T) {
 	if specs["comment-first"].PrimaryAction != "place-comment" || specs["comment-first"].PrimaryLabel != "画布选点" {
 		t.Fatalf("comment empty must guide canvas pick: %+v", specs["comment-first"])
 	}
-	if specs["comment-canvas-unavailable"].PrimaryAction != "" {
-		t.Fatalf("unavailable canvas must not offer active pick button: %+v", specs["comment-canvas-unavailable"])
+	if specs["comment-canvas-unavailable"].PrimaryEnabled || specs["comment-canvas-unavailable"].PrimaryLabel != "画布选点" {
+		t.Fatalf("unavailable canvas must show disabled pick button: %+v", specs["comment-canvas-unavailable"])
 	}
 	if specs["activity"].PrimaryAction != "" || specs["activity"].SecondaryAction != "" {
 		t.Fatal("activity empty should be calm without buttons")
 	}
-	if specs["comment-spectator"].SecondaryAction != "switch-chat" || specs["comment-spectator"].PrimaryAction != "" {
-		t.Fatalf("spectator empty wrong actions: %+v", specs["comment-spectator"])
+	if specs["comment-spectator"].PrimaryAction != "switch-chat" || specs["comment-spectator"].SecondaryAction != "" {
+		t.Fatalf("spectator empty must offer Mac primary switch-chat action: %+v", specs["comment-spectator"])
 	}
 	if specs["search-hit-none"].PrimaryLabel != "清空搜索" || specs["search-hit-none"].PrimaryAction != "clear-search" {
 		t.Fatalf("search empty must offer clear search: %+v", specs["search-hit-none"])

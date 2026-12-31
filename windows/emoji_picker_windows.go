@@ -1,21 +1,28 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 )
 
-// Native uispace-style emoji picker popup (insert/react modes, search and category grid).
+// Native emoji picker popup aligned with EmojiPicker.swift (surface background,
+// raised search/preview fields, recent + category sections, quick reaction bar in
+// react mode only, 8-column 28pt cells, sage selection + deep accent focus ring).
 // GDI lifecycle: shared brushes from brush() and stock objects are never destroyed.
 
 const (
 	emojiPickerCols        = 8
-	emojiPickerVisibleRows = 6
+	emojiPickerVisibleRows = 6 // legacy pure scroll tests; viewport height is Mac gridMaxHeight
 	emojiSearchControlID   = 3001
+	emojiScrollTimerID     = 2
 
 	wmKeyDown      = 0x100
 	wmChar         = 0x102
 	wmCommand      = 0x111
+	wmTimer        = 0x113
 	wmPaint        = 0xf
 	wmEraseBkGnd   = 0x14
 	wmClose        = 0x10
@@ -39,6 +46,8 @@ const (
 	csDropShadow   = 0x00020000
 	enChange       = 0x300
 	srcCopy        = 0x00CC0020
+	swpNoZOrder    = 0x0004
+	swpNoActivate  = 0x0010
 )
 
 var (
@@ -54,6 +63,13 @@ type pickerPaintStruct struct {
 	Box             uiRect
 	Restore, Update int32
 	Reserved        [32]byte
+}
+
+type monitorInfoWin struct {
+	Size    uint32
+	Monitor uiRect
+	Work    uiRect
+	Flags   uint32
 }
 
 type emojiPickerWindow struct {
@@ -75,6 +91,27 @@ type emojiPickerWindow struct {
 	boldFont        uintptr
 	closed          bool
 	deactivateClose bool
+
+	// Mac-parity picker state.
+	sections        []emojiCategory
+	layout          emojiListLayout
+	recent          []string
+	activeTab       string
+	scrollY         int32
+	widthLogical    int32
+	maxGridLogical  int32
+	gridFocus       bool
+	reduceMotion    bool
+	quickHover      int
+	anchorBox       uiRect
+	workArea        uiRect
+	preferAbove     bool
+	tabEmojiFont    uintptr
+	headerFont      uintptr
+	scrollAnimFrom  int32
+	scrollAnimTo    int32
+	scrollAnimStart int64
+	scrollAnimating bool
 }
 
 var (
@@ -91,81 +128,197 @@ func makePickerFont(heightPx, weight int32, family string) uintptr {
 	return f
 }
 
-func emojiPickerWindowSize() (int32, int32) { return dpi(336), dpi(412) }
+func emojiPickerWindowSize() (int32, int32) { return dpi(300), dpi(340) }
+
+func toUIRectFromEmoji(r emojiRect) uiRect { return uiRect{r.L, r.T, r.R, r.B} }
+
+func pointFromLParam(l uintptr) (int32, int32) {
+	x, y := int32(l&0xffff), int32(l>>16&0xffff)
+	if x > 32767 {
+		x -= 65536
+	}
+	if y > 32767 {
+		y -= 65536
+	}
+	return x, y
+}
+
+func unscalePickerLogical(v int32) int32 {
+	if unitScale <= 0 {
+		return v
+	}
+	return int32((int64(v)*96 + int64(unitScale)/2) / int64(unitScale))
+}
+
+func (ep *emojiPickerWindow) pickerWidthLogical() int32 {
+	if ep.widthLogical > 0 {
+		return ep.widthLogical
+	}
+	return 300
+}
+
+func (ep *emojiPickerWindow) pickerMaxGridLogical() int32 {
+	if ep.maxGridLogical > 0 {
+		return ep.maxGridLogical
+	}
+	return 200
+}
+
+func (ep *emojiPickerWindow) currentChrome() emojiChrome {
+	maxGrid := ep.pickerMaxGridLogical()
+	// Keep viewport inside work area when work area is known and short (min 112).
+	workH := ep.workArea.B - ep.workArea.T
+	if workH > 0 {
+		maxVP := workH - 2*dpi(8) - ep.estimatedNonViewportH()
+		if maxGridLogical := max(int32(112), unscalePickerLogical(maxVP)); maxVP < dpi(maxGrid) && maxGridLogical < maxGrid {
+			maxGrid = maxGridLogical
+		}
+	}
+	vpH := emojiPickerViewportH(ep.layout.TotalH, maxGrid, dpi)
+	return computeEmojiPickerChrome(ep.mode, ep.pickerWidthLogical(), vpH, len(ep.items) > 0, ep.query != "", dpi)
+}
+
+func (ep *emojiPickerWindow) estimatedNonViewportH() int32 {
+	// Measure chrome with a zero viewport to get exact non-viewport chrome height.
+	c0 := computeEmojiPickerChrome(ep.mode, ep.pickerWidthLogical(), 0, len(ep.items) > 0, ep.query != "", dpi)
+	return c0.WindowH - (c0.Viewport.B - c0.Viewport.T)
+}
 
 func (ep *emojiPickerWindow) searchBoxRect() uiRect {
-	w, _ := emojiPickerWindowSize()
-	return uiRect{dpi(12), dpi(12), w - dpi(12), dpi(44)}
+	return toUIRectFromEmoji(ep.currentChrome().Search)
 }
-
 func (ep *emojiPickerWindow) quickBarRect() uiRect {
-	w, _ := emojiPickerWindowSize()
-	return uiRect{dpi(12), dpi(50), w - dpi(12), dpi(82)}
+	return toUIRectFromEmoji(ep.currentChrome().Quick)
 }
-
-func (ep *emojiPickerWindow) gridRect() uiRect {
-	w, _ := emojiPickerWindowSize()
-	totalW := int32(emojiPickerCols) * dpi(38)
-	left := (w - totalW) / 2
-	top := dpi(88)
-	return uiRect{left, top, left + totalW, top + int32(emojiPickerVisibleRows)*dpi(38)}
-}
-
+func (ep *emojiPickerWindow) gridRect() uiRect { return toUIRectFromEmoji(ep.currentChrome().Viewport) }
 func (ep *emojiPickerWindow) previewRect() uiRect {
-	w, _ := emojiPickerWindowSize()
-	return uiRect{dpi(12), dpi(322), w - dpi(12), dpi(358)}
+	return toUIRectFromEmoji(ep.currentChrome().Preview)
 }
-
 func (ep *emojiPickerWindow) tabBarRect() uiRect {
-	w, _ := emojiPickerWindowSize()
-	return uiRect{dpi(12), dpi(364), w - dpi(12), dpi(400)}
+	return toUIRectFromEmoji(ep.currentChrome().CategoryBar)
 }
 
-func toEmojiRect(r uiRect) emojiRect { return emojiRect{r.L, r.T, r.R, r.B} }
+func (ep *emojiPickerWindow) viewportH() int32 {
+	ch := ep.currentChrome()
+	return ch.Viewport.B - ch.Viewport.T
+}
+
+func (ep *emojiPickerWindow) redraw() {
+	if ep.hwnd != 0 {
+		invalidate(ep.hwnd)
+	}
+}
+
+func (ep *emojiPickerWindow) rebuildModel(resetSelection bool) {
+	ep.sections = emojiPickerSections(ep.cats, ep.query, ep.recent)
+	vpW := max(dpi(80), dpi(ep.pickerWidthLogical())-2*dpi(10))
+	ep.layout = buildEmojiListLayout(ep.sections, ep.query, vpW, dpi)
+	ep.items = ep.layout.Items
+	if resetSelection || ep.selected < 0 || ep.selected >= len(ep.items) {
+		if len(ep.items) == 0 {
+			ep.selected, ep.hover = -1, -1
+		} else {
+			ep.selected, ep.hover = 0, 0
+		}
+	} else if ep.hover >= len(ep.items) {
+		ep.hover = ep.selected
+	}
+	ep.catIndex = emojiCategoryIndexByID(ep.cats, ep.activeTab)
+	ep.scrollY = clampEmojiListScrollY(ep.scrollY, ep.layout.TotalH, ep.viewportH())
+}
 
 func (ep *emojiPickerWindow) refilter() {
-	ep.items = filterEmoji(ep.cats, ep.catIndex, ep.query)
-	ep.selected = 0
+	ep.activeTab, ep.catIndex = emojiPickerActiveTabForQuery(ep.query, ep.cats)
+	ep.scrollY = 0
 	ep.scroll = 0
-	invalidate(ep.hwnd)
+	ep.stopScrollAnim()
+	ep.rebuildModel(true)
+	ep.resizeWindowToFit()
+	ep.redraw()
+}
+
+func (ep *emojiPickerWindow) resizeWindowToFit() {
+	ch := ep.currentChrome()
+	if ep.hwnd != 0 {
+		w := ep.workArea
+		workW, workH := w.R-w.L, w.B-w.T
+		if workW <= 0 {
+			workW = 1920
+		}
+		if workH <= 0 {
+			workH = 1040
+		}
+		cur := client(ep.hwnd)
+		if cur.R-cur.L != ch.WindowW || cur.B-cur.T != ch.WindowH {
+			x, y := emojiPickerAnchoredPlacement(
+				ep.anchorBox.L, ep.anchorBox.T, ep.anchorBox.R, ep.anchorBox.B,
+				ch.WindowW, ch.WindowH, ep.workArea.L, ep.workArea.T, workW, workH, ep.preferAbove,
+			)
+			ui32.NewProc("SetWindowPos").Call(ep.hwnd, 0, signed(x), signed(y), signed(ch.WindowW), signed(ch.WindowH), swpNoZOrder|swpNoActivate)
+		}
+	}
+	if ep.search != 0 {
+		se := ch.SearchEdit
+		ui32.NewProc("SetWindowPos").Call(ep.search, 0, signed(se.L), signed(se.T), signed(max(int32(8), se.R-se.L)), signed(max(int32(8), se.B-se.T)), swpNoZOrder|swpNoActivate)
+	}
 }
 
 func (ep *emojiPickerWindow) syncScroll() {
 	if len(ep.items) == 0 {
-		ep.scroll = 0
+		ep.scroll, ep.scrollY = 0, 0
 		return
 	}
 	if ep.selected >= len(ep.items) {
 		ep.selected = len(ep.items) - 1
 	}
+	if len(ep.layout.Rows) > 0 {
+		vpH := ep.viewportH()
+		ep.scrollY = ensureEmojiListSelectionVisible(ep.layout, ep.selected, vpH, ep.scrollY)
+		pitch := max(dpi(30), 1)
+		ep.scroll = int(ep.scrollY / pitch)
+		return
+	}
+	// Fallback for synthetic structs without section layout (native subclass tests).
 	ep.scroll = clampEmojiScroll(ep.scroll, ep.selected, emojiPickerVisibleRows, emojiPickerCols, len(ep.items))
 }
 
 func (ep *emojiPickerWindow) handleKey(vk int) bool {
 	switch vk {
-	case emojiVKLeft, emojiVKUp, emojiVKRight, emojiVKDown:
-		if len(ep.items) > 0 {
-			if ep.selected < 0 {
-				ep.selected = 0
+	case emojiVKLeft, emojiVKUp, emojiVKRight, emojiVKDown, emojiVKHome, emojiVKEnd, emojiVKPrior, emojiVKNext:
+		if len(ep.items) == 0 {
+			return true
+		}
+		// Mac search field Down arrow transfers focus to the grid (lines 249-254).
+		if vk == emojiVKDown && ep.search != 0 && !ep.gridFocus {
+			f, _, _ := ui32.NewProc("GetFocus").Call()
+			if f == ep.search {
+				ep.gridFocus = true
+				if ep.hwnd != 0 {
+					ui32.NewProc("SetFocus").Call(ep.hwnd)
+				}
+				ep.selected = min(max(ep.selected, 0), len(ep.items)-1)
+				ep.syncScroll()
+				ep.redraw()
+				return true
 			}
-			ep.selected = moveEmojiIndex(ep.selected, len(ep.items), emojiPickerCols, vk)
-			ep.syncScroll()
-			invalidate(ep.hwnd)
 		}
+		visibleRows := max(1, int(ep.viewportH()/max(dpi(30), 1)))
+		ep.selected = emojiMoveIndexKey(ep.selected, len(ep.items), emojiPickerCols, visibleRows, vk)
+		ep.hover = ep.selected // Mac moveHighlight updates hovered = flatItems[highlighted] (line 315).
+		ep.gridFocus = true
+		ep.syncScroll()
+		ep.redraw()
 		return true
-	case 0x21: // VK_PRIOR page up
-		if len(ep.items) > 0 {
-			ep.selected = max(0, ep.selected-emojiPickerCols*emojiPickerVisibleRows/2)
-			ep.syncScroll()
-			invalidate(ep.hwnd)
+	case emojiVKTab:
+		ep.gridFocus = !ep.gridFocus
+		if ep.gridFocus {
+			if ep.hwnd != 0 {
+				ui32.NewProc("SetFocus").Call(ep.hwnd)
+			}
+		} else if ep.search != 0 {
+			ui32.NewProc("SetFocus").Call(ep.search)
 		}
-		return true
-	case 0x22: // VK_NEXT page down
-		if len(ep.items) > 0 {
-			ep.selected = min(len(ep.items)-1, ep.selected+emojiPickerCols*emojiPickerVisibleRows/2)
-			ep.syncScroll()
-			invalidate(ep.hwnd)
-		}
+		ep.redraw()
 		return true
 	case emojiVKReturn:
 		ep.choose()
@@ -190,15 +343,87 @@ func (ep *emojiPickerWindow) pickText(text string) {
 		return
 	}
 	owner := ep.owner
-	ep.close(false)
 	if owner == nil {
 		return
 	}
+	// Record recent for both insert & react picks (Mac choose() line 326), only
+	// after the route validated its target (invalid react targets touch nothing).
+	ep.recent = recordRecentEmoji(ep.recent, text)
+	saveRecentEmojiFile(ep.recent)
+	ep.close(false)
 	if route.Action == "reaction" {
 		owner.sendReaction(route.Emoji, route.Target)
 		return
 	}
 	owner.insertIntoDraft(route.Emoji)
+}
+
+func (ep *emojiPickerWindow) clearSearch() {
+	ep.query = ""
+	if ep.search != 0 {
+		setText(ep.search, "")
+		ui32.NewProc("SetFocus").Call(ep.search)
+	}
+	ep.gridFocus = false
+	ep.refilter()
+}
+
+func (ep *emojiPickerWindow) selectCategoryTab(tab int) {
+	if tab < 0 || tab >= len(ep.cats) {
+		return
+	}
+	hadQuery := strings.TrimSpace(ep.query) != ""
+	if ep.query != "" || (ep.search != 0 && getText(ep.search) != "") {
+		ep.query = ""
+		if ep.search != 0 {
+			setText(ep.search, "")
+		}
+	}
+	ep.activeTab = ep.cats[tab].ID
+	ep.catIndex = tab
+	ep.rebuildModel(hadQuery)
+	ep.resizeWindowToFit()
+	if target, ok := emojiScrollYForSection(ep.layout, ep.activeTab, ep.viewportH()); ok {
+		ep.animateScrollTo(target)
+	}
+	ep.redraw()
+}
+
+func (ep *emojiPickerWindow) stopScrollAnim() {
+	if ep.hwnd != 0 {
+		ui32.NewProc("KillTimer").Call(ep.hwnd, emojiScrollTimerID)
+	}
+	ep.scrollAnimating = false
+}
+
+func (ep *emojiPickerWindow) animateScrollTo(target int32) {
+	target = clampEmojiListScrollY(target, ep.layout.TotalH, ep.viewportH())
+	from := ep.scrollY
+	duration := emojiTabScrollDurationMs(ep.reduceMotion)
+	if duration <= 0 || from == target {
+		ep.stopScrollAnim()
+		ep.scrollY = target
+		return
+	}
+	ep.scrollAnimFrom, ep.scrollAnimTo = from, target
+	ep.scrollAnimStart = pickerTickNow()
+	ep.scrollAnimating = true
+	if ep.hwnd != 0 {
+		ui32.NewProc("SetTimer").Call(ep.hwnd, emojiScrollTimerID, 16, 0)
+	}
+}
+
+func (ep *emojiPickerWindow) tickScrollAnim() {
+	if !ep.scrollAnimating {
+		return
+	}
+	elapsed := pickerTickNow() - ep.scrollAnimStart
+	pos, done := emojiScrollAnimFrame(ep.scrollAnimFrom, ep.scrollAnimTo, elapsed, emojiTabScrollDurationMs(ep.reduceMotion), ep.reduceMotion)
+	ep.scrollY = pos
+	if done {
+		ep.stopScrollAnim()
+	}
+	ep.redraw()
 }
 
 func (ep *emojiPickerWindow) close(restoreFocus bool) {
@@ -209,6 +434,7 @@ func (ep *emojiPickerWindow) close(restoreFocus bool) {
 	owner := ep.owner
 	hwnd := ep.hwnd
 	if hwnd != 0 {
+		ui32.NewProc("KillTimer").Call(hwnd, emojiScrollTimerID)
 		ui32.NewProc("DestroyWindow").Call(hwnd)
 	}
 	if restoreFocus && owner != nil && !owner.closed {
@@ -222,6 +448,15 @@ func (ep *emojiPickerWindow) close(restoreFocus bool) {
 	}
 }
 
+func (ep *emojiPickerWindow) destroyFonts() {
+	for _, f := range []*uintptr{&ep.emojiFont, &ep.tabEmojiFont, &ep.headerFont} {
+		if *f != 0 {
+			gdi.NewProc("DeleteObject").Call(*f)
+			*f = 0
+		}
+	}
+}
+
 func (ep *emojiPickerWindow) cleanup() {
 	// Fallback if child WM_NCDESTROY did not already restore the subclass.
 	if ep.search != 0 && ep.origEdit != 0 {
@@ -231,13 +466,31 @@ func (ep *emojiPickerWindow) cleanup() {
 		ep.origEdit = 0
 	}
 	ep.search = 0
-	if ep.emojiFont != 0 {
-		gdi.NewProc("DeleteObject").Call(ep.emojiFont)
-		ep.emojiFont = 0
-	}
+	ep.stopScrollAnim()
+	ep.destroyFonts()
 	if activeEmojiPicker == ep {
 		activeEmojiPicker = nil
 	}
+}
+
+func (ep *emojiPickerWindow) headerFontOr() uintptr {
+	if ep.headerFont != 0 {
+		return ep.headerFont
+	}
+	if smallBoldFont != 0 {
+		return smallBoldFont
+	}
+	return panelBoldFont
+}
+
+func (ep *emojiPickerWindow) smallFontOr() uintptr {
+	if smallFont != 0 {
+		return smallFont
+	}
+	if ep.uiFont != 0 {
+		return ep.uiFont
+	}
+	return panelFont
 }
 
 func (ep *emojiPickerWindow) paint() {
@@ -260,90 +513,126 @@ func (ep *emojiPickerWindow) paint() {
 	}()
 
 	full := uiRect{0, 0, w, h}
-	roundedBorder(memDC, full, cCanvas, cHairline, dpi(12), dpi(1))
+	fill(memDC, full, cSurface)
+	roundedBorder(memDC, full, cSurface, cHairline, dpi(12), dpi(1))
 
+	ch := ep.currentChrome()
 	focus, _, _ := ui32.NewProc("GetFocus").Call()
-	edge := cHairline
+	edge := uint32(cHairline)
+	bw := max(dpi(1), int32(1))
 	if focus == ep.search {
 		edge = cAccentText
+		bw = max(dpi(1), (dpi(3)+1)/2)
 	}
-	roundedBorder(memDC, ep.searchBoxRect(), cSurface, edge, dpi(10), dpi(1))
+	roundedBorder(memDC, toUIRectFromEmoji(ch.Search), cRaised, edge, dpi(8), bw)
 
-	quick := ep.quickBarRect()
-	if emojiQuickBarVisible(ep.mode) {
-		quickEmojis := quickReactionEmojis()
-		qStep := (quick.R - quick.L) / int32(len(quickEmojis))
-		for i, symbol := range quickEmojis {
-			cell := uiRect{quick.L + int32(i)*qStep + dpi(3), quick.T + dpi(2), quick.L + int32(i+1)*qStep - dpi(3), quick.B - dpi(2)}
-			rounded(memDC, cell, cRaised, (cell.B-cell.T)/2)
-			label(memDC, symbol, &cell, ep.emojiFont, cInk, 0x25)
-		}
-	} else if hint := emojiModeBannerText(ep.mode); hint != "" {
-		label(memDC, hint, &quick, smallFont, cSecondary, 0x24)
-	}
-
-	grid := ep.gridRect()
-	cellW, cellH := dpi(38), dpi(38)
-	if len(ep.items) == 0 {
-		badge := emojiSearchBadgeRect(toEmojiRect(grid), dpi)
-		badgeR := uiRect{badge.L, badge.T, badge.R, badge.B}
-		drawCircle(memDC, badgeR.L, badgeR.T, badgeR.R-badgeR.L, cRaised, 0, 0)
-		iconR := uiRect{badgeR.L + dpi(10), badgeR.T + dpi(10), badgeR.R - dpi(10), badgeR.B - dpi(10)}
-		drawKubaiOr(memDC, "search", "muted", iconR, func() {
-			drawScopeIcon(memDC, (iconR.L+iconR.R)/2, (iconR.T+iconR.B)/2, cMuted)
+	// Search icon + clear X button.
+	drawKubaiOr(memDC, "search", "muted", toUIRectFromEmoji(ch.SearchIcon), func() {
+		ir := ch.SearchIcon
+		drawScopeIcon(memDC, (ir.L+ir.R)/2, (ir.T+ir.B)/2, cSecondary)
+	})
+	if ch.HasSearchClear {
+		cr := toUIRectFromEmoji(ch.SearchClear)
+		iconBox := uiRect{cr.L + (cr.R-cr.L-dpi(12))/2, cr.T + (cr.B-cr.T-dpi(12))/2, 0, 0}
+		iconBox.R, iconBox.B = iconBox.L+dpi(12), iconBox.T+dpi(12)
+		drawKubaiOr(memDC, "x", "muted", iconBox, func() {
+			label(memDC, "×", &cr, ep.smallFontOr(), cSecondary, 0x25)
 		})
-		title := uiRect{grid.L + dpi(8), grid.T + dpi(86), grid.R - dpi(8), grid.T + dpi(114)}
-		label(memDC, emptySearchTitle(ep.query), &title, smallBoldFont, cInk, 0x25)
-		if ep.query != "" {
-			clearR := emojiClearSearchRect(toEmojiRect(grid), dpi)
-			cr := uiRect{clearR.L, clearR.T, clearR.R, clearR.B}
-			roundedBorder(memDC, cr, cSurface, cHairline, (cr.B-cr.T)/2, dpi(1))
-			label(memDC, "清空搜索", &cr, smallFont, cAccentText, 0x25)
-		}
-	} else {
-		for row := int32(0); row < emojiPickerVisibleRows; row++ {
-			for col := int32(0); col < emojiPickerCols; col++ {
-				idx := (ep.scroll+int(row))*emojiPickerCols + int(col)
-				if idx < 0 || idx >= len(ep.items) {
-					continue
-				}
-				x := grid.L + col*cellW
-				y := grid.T + row*cellH
-				cell := uiRect{x + dpi(2), y + dpi(2), x + cellW - dpi(2), y + cellH - dpi(2)}
-				if idx == ep.selected {
-					roundedBorder(memDC, cell, cAccentFill, cAccentText, dpi(10), dpi(1))
-				} else if idx == ep.hover {
-					rounded(memDC, cell, cTint, dpi(10))
-				}
-				label(memDC, ep.items[idx].Emoji, &cell, ep.emojiFont, ink, 0x25)
-			}
-		}
-	}
-	if hint, show := emojiPickerPreviewHint(ep.mode, ep.items, ep.selected); show {
-		pv := ep.previewRect()
-		fill(memDC, uiRect{pv.L, pv.T - dpi(5), pv.R, pv.T - dpi(4)}, cHairline)
-		item := ep.items[ep.selected]
-		emojiR := uiRect{pv.L + dpi(2), pv.T, pv.L + dpi(38), pv.B}
-		label(memDC, item.Emoji, &emojiR, ep.emojiFont, ink, 0x25)
-		nameR := uiRect{pv.L + dpi(42), pv.T, pv.R, pv.B}
-		label(memDC, hint, &nameR, smallFont, cInk, 0x24)
 	}
 
-	// Bottom category tabs.
-	bar := ep.tabBarRect()
-	tabs := len(ep.cats)
-	for i, cat := range ep.cats {
-		tLeft := bar.L + int32(i)*((bar.R-bar.L)/int32(max(1, tabs)))
-		tRight := bar.L + int32(i+1)*((bar.R-bar.L)/int32(max(1, tabs)))
-		if i == tabs-1 {
-			tRight = bar.R
+	// Quick reaction bar: only in react mode, inside raised rounded-10 container.
+	if ch.HasQuick {
+		rounded(memDC, toUIRectFromEmoji(ch.Quick), cRaised, dpi(10))
+		qRects := emojiQuickButtonRects(ch.Quick, len(quickReactionEmojis()), dpi(3), dpi(4))
+		for i, qr := range qRects {
+			ur := toUIRectFromEmoji(qr)
+			if i == ep.quickHover {
+				rounded(memDC, ur, cTint, dpi(8))
+			}
+			label(memDC, quickReactionEmojis()[i], &ur, ep.emojiFont, cInk, 0x25)
 		}
-		tr := uiRect{tLeft + dpi(2), bar.T + dpi(2), tRight - dpi(2), bar.B - dpi(2)}
-		if i == ep.catIndex {
-			rounded(memDC, tr, cAccentFill, dpi(10))
-		}
-		label(memDC, cat.Icon, &tr, ep.emojiFont, ink, 0x25)
 	}
+
+	// Scroll viewport with GDI clip so partial rows never paint over divider/bar.
+	vp := ch.Viewport
+	vpR := toUIRectFromEmoji(vp)
+	fill(memDC, vpR, cSurface)
+	savedDC, _, _ := gdi.NewProc("SaveDC").Call(memDC)
+	gdi.NewProc("IntersectClipRect").Call(memDC, signed(vp.L), signed(vp.T), signed(vp.R), signed(vp.B))
+	if len(ep.items) == 0 {
+		badge := emojiSearchBadgeRect(vp, dpi)
+		badgeR := toUIRectFromEmoji(badge)
+		tileFill := blendColorRef(cSurface, cAccentFill, 0.30)
+		roundedBorder(memDC, badgeR, tileFill, cHairline, dpi(14), dpi(1))
+		iconR := uiRect{badgeR.L + (badgeR.R-badgeR.L-dpi(20))/2, badgeR.T + (badgeR.B-badgeR.T-dpi(20))/2, 0, 0}
+		iconR.R, iconR.B = iconR.L+dpi(20), iconR.T+dpi(20)
+		drawKubaiOr(memDC, "search", "accent", iconR, func() {
+			drawScopeIcon(memDC, (iconR.L+iconR.R)/2, (iconR.T+iconR.B)/2, cAccentText)
+		})
+		clearR := emojiClearSearchRect(vp, dpi)
+		titleR := uiRect{vpR.L + dpi(12), badge.B + dpi(4), vpR.R - dpi(12), clearR.T - dpi(4)}
+		label(memDC, emptySearchTitle(ep.query), &titleR, ep.smallFontOr(), cSecondary, 0x25|0x8000)
+		pillFill := blendColorRef(cSurface, cAccentFill, 0.38)
+		cr := toUIRectFromEmoji(clearR)
+		roundedBorder(memDC, cr, pillFill, pillFill, (cr.B-cr.T)/2, dpi(1))
+		label(memDC, "清空搜索", &cr, ep.smallFontOr(), cAccentText, 0x25)
+	} else {
+		for _, hdr := range emojiVisibleHeaders(ep.layout, vp, ep.scrollY) {
+			hr := toUIRectFromEmoji(emojiRect{hdr.Rect.L + dpi(4), hdr.Rect.T, hdr.Rect.R, hdr.Rect.B - dpi(2)})
+			label(memDC, hdr.Label, &hr, ep.headerFontOr(), cSecondary, 0x24|0x8000)
+		}
+		for _, vc := range emojiVisibleCells(ep.layout, vp, ep.scrollY) {
+			cell := toUIRectFromEmoji(vc.Rect)
+			isHover := vc.Index == ep.hover
+			isHighlighted := vc.Index == ep.selected && ep.gridFocus
+			if isHighlighted {
+				// Mac cell: accentFill fill + accentText stroke when grid focused (lines 275-280).
+				roundedBorder(memDC, cell, cAccentFill, cAccentText, dpi(6), max(dpi(1), (dpi(3)+1)/2))
+			} else if isHover {
+				rounded(memDC, cell, cAccentFill, dpi(6))
+			}
+			label(memDC, ep.items[vc.Index].Emoji, &cell, ep.emojiFont, cInk, 0x25)
+		}
+	}
+	gdi.NewProc("RestoreDC").Call(memDC, uintptr(savedDC))
+
+	if thumb, ok := emojiScrollbarThumb(vp, ep.layout.TotalH, ep.scrollY, dpi); ok {
+		rounded(memDC, toUIRectFromEmoji(thumb), blendColorRef(cHairline, cMuted, 0.4), dpi(2))
+	}
+
+	fill(memDC, toUIRectFromEmoji(ch.Divider), cHairline)
+	tabRects := emojiCategoryTabRects(ch.CategoryBar, len(ep.cats), dpi(2))
+	for i, cat := range ep.cats {
+		if i >= len(tabRects) {
+			break
+		}
+		tr := toUIRectFromEmoji(tabRects[i])
+		active := ep.activeTab == cat.ID
+		if active {
+			// Prompt: sage selected background with dark foreground (contrast >= 4.5).
+			rounded(memDC, tr, cAccentFill, dpi(8))
+		}
+		iconR := uiRect{tr.L, tr.T + dpi(1), tr.R, tr.B - dpi(4)}
+		label(memDC, cat.Icon, &iconR, ep.tabEmojiFont, cInk, 0x25)
+		if active {
+			cx := (tr.L + tr.R) / 2
+			barR := uiRect{cx - dpi(9), tr.B - dpi(5), cx + dpi(9), tr.B - dpi(3)}
+			fill(memDC, barR, cAccentText)
+		}
+	}
+
+	// Preview footer card: field(raised) rounded 8, emoji + Chinese action label.
+	pvIdx := emojiPreviewIndex(ep.hover, ep.selected, len(ep.items))
+	if hint, show := emojiPickerPreviewHint(ep.mode, ep.items, pvIdx); show && ch.HasPreview {
+		pvR := toUIRectFromEmoji(ch.Preview)
+		rounded(memDC, pvR, cRaised, dpi(8))
+		item := ep.items[pvIdx]
+		emojiR := uiRect{pvR.L + dpi(6), pvR.T, pvR.L + dpi(36), pvR.B}
+		label(memDC, item.Emoji, &emojiR, ep.emojiFont, cInk, 0x25)
+		nameR := uiRect{pvR.L + dpi(38), pvR.T, pvR.R - dpi(8), pvR.B}
+		label(memDC, hint, &nameR, ep.smallFontOr(), cSecondary, 0x24|0x8000)
+	}
+
 	gdi.NewProc("BitBlt").Call(dc, 0, 0, signed(w), signed(h), memDC, 0, 0, srcCopy)
 }
 
@@ -360,7 +649,7 @@ func ensureEmojiPickerClass() {
 		Proc:       emojiPickerCallback,
 		Instance:   appInstance,
 		Cursor:     cursor,
-		Background: brush(bg),
+		Background: brush(cSurface),
 		Name:       name,
 	}
 	ui32.NewProc("RegisterClassExW").Call(addr(&wc))
@@ -370,6 +659,9 @@ func ensureEmojiPickerClass() {
 var imm32 = syscall.NewLazyDLL("imm32.dll")
 
 func imeComposing(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
 	imm := imm32.NewProc("ImmGetContext")
 	himc, _, _ := imm.Call(hwnd)
 	if himc == 0 {
@@ -406,6 +698,41 @@ func pickerTickNow() int64 {
 	return int64(v)
 }
 
+func emojiRecentFilePath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "AffinityTogether", emojiRecentFileName)
+}
+
+func loadRecentEmojiFile() []string {
+	p := emojiRecentFilePath()
+	if p == "" {
+		return []string{}
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return []string{}
+	}
+	return parseRecentEmojiJSON(data)
+}
+
+func saveRecentEmojiFile(recent []string) {
+	p := emojiRecentFilePath()
+	if p == "" {
+		return
+	}
+	data, err := marshalRecentEmojiJSON(recent)
+	if err != nil {
+		return
+	}
+	if os.MkdirAll(filepath.Dir(p), 0o700) != nil {
+		return
+	}
+	_ = os.WriteFile(p, data, 0o600)
+}
+
 func emojiSearchEditProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	ep := activeEmojiPicker
 	if ep != nil && ep.search == h {
@@ -431,8 +758,11 @@ func emojiSearchEditProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 					}
 				}
 			}
-			if msg == wmSetFocus || msg == wmKillFocus {
-				invalidate(ep.hwnd)
+			if msg == wmSetFocus {
+				ep.gridFocus = false
+				ep.redraw()
+			} else if msg == wmKillFocus {
+				ep.redraw()
 			}
 		}
 		if ep.closed {
@@ -461,9 +791,10 @@ func emojiPickerWndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		ep.paint()
 		return 0
 	case wmCtlColorEdit:
-		gdi.NewProc("SetBkColor").Call(w, uintptr(cSurface))
+		// Mac search field background is PanelPalette.raised (field token).
+		gdi.NewProc("SetBkColor").Call(w, uintptr(cRaised))
 		gdi.NewProc("SetTextColor").Call(w, uintptr(cInk))
-		return brush(cSurface)
+		return brush(cRaised)
 	case wmCommand:
 		id, code := int(w&0xffff), int(w>>16&0xffff)
 		if id == emojiSearchControlID && code == enChange {
@@ -475,80 +806,88 @@ func emojiPickerWndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			return 0
 		}
 	case wmKeyDown:
-		if !imeComposing(h) {
+		if !imeComposing(h) && emojiKeyAllowed(imeComposing(h), int(w)) {
 			if ep.handleKey(int(w)) {
 				return 0
 			}
 		}
+	case wmTimer:
+		if w == emojiScrollTimerID {
+			ep.tickScrollAnim()
+			return 0
+		}
 	case wmLButtonDown:
-		x, y := int32(l&0xffff), int32(l>>16&0xffff)
-		if x > 32767 {
-			x -= 65536
-		}
-		if y > 32767 {
-			y -= 65536
-		}
-		quickIdx := emojiQuickAtMode(ep.mode, x, y, toEmojiRect(ep.quickBarRect()), len(quickReactionEmojis()))
-		if quickIdx >= 0 {
-			ep.pickText(quickReactionEmojis()[quickIdx])
-			return 0
-		}
-		g := ep.gridRect()
-		if len(ep.items) == 0 {
-			if ep.query != "" {
-				cr := emojiClearSearchRect(toEmojiRect(g), dpi)
-				if emojiRectContains(x, y, cr) {
-					ep.query = ""
-					setText(ep.search, "")
-					ep.refilter()
-					ui32.NewProc("SetFocus").Call(ep.search)
-					return 0
-				}
+		x, y := pointFromLParam(l)
+		ch := ep.currentChrome()
+		if ch.HasQuick {
+			qRects := emojiQuickButtonRects(ch.Quick, len(quickReactionEmojis()), dpi(3), dpi(4))
+			if quickIdx := emojiQuickButtonAt(x, y, qRects); quickIdx >= 0 {
+				ep.pickText(quickReactionEmojis()[quickIdx])
+				return 0
 			}
+		}
+		if ch.HasSearchClear && emojiRectContains(x, y, ch.SearchClear) {
+			ep.clearSearch()
 			return 0
 		}
-		idx := emojiCellAt(x, y, toEmojiRect(g), emojiPickerCols, dpi(38), dpi(38), ep.scroll*emojiPickerCols, len(ep.items))
-		if idx >= 0 {
+		if len(ep.items) == 0 {
+			cr := emojiClearSearchRect(ch.Viewport, dpi)
+			if ep.query != "" && emojiRectContains(x, y, cr) {
+				ep.clearSearch()
+				return 0
+			}
+		} else if idx := emojiHitCellAt(ep.layout, ch.Viewport, ep.scrollY, x, y); idx >= 0 {
 			ep.selected = idx
+			ep.hover = idx
 			ep.choose()
 			return 0
 		}
-		bar := ep.tabBarRect()
-		tab := emojiTabAt(x, y, toEmojiRect(bar), len(ep.cats))
-		if tab >= 0 {
-			ep.catIndex = tab
-			if ep.query != "" || getText(ep.search) != "" {
-				ep.query = ""
-				setText(ep.search, "")
-			}
-			ep.refilter()
+		tabRects := emojiCategoryTabRects(ch.CategoryBar, len(ep.cats), dpi(2))
+		if tab := emojiCategoryTabAt(x, y, tabRects); tab >= 0 {
+			ep.selectCategoryTab(tab)
 			return 0
 		}
-		sb := ep.searchBoxRect()
-		if x >= sb.L && x <= sb.R && y >= sb.T && y <= sb.B {
-			ui32.NewProc("SetFocus").Call(ep.search)
+		if emojiRectContains(x, y, ch.Search) {
+			if ep.search != 0 {
+				ui32.NewProc("SetFocus").Call(ep.search)
+			}
+			ep.gridFocus = false
+			ep.redraw()
 			return 0
 		}
 	case wmMouseMove:
-		g := ep.gridRect()
-		x, y := int32(l&0xffff), int32(l>>16&0xffff)
-		idx := emojiCellAt(x, y, toEmojiRect(g), emojiPickerCols, dpi(38), dpi(38), ep.scroll*emojiPickerCols, len(ep.items))
-		if idx != ep.hover {
-			ep.hover = idx
-			invalidate(ep.hwnd)
+		x, y := pointFromLParam(l)
+		ch := ep.currentChrome()
+		quickHover := -1
+		if ch.HasQuick {
+			qRects := emojiQuickButtonRects(ch.Quick, len(quickReactionEmojis()), dpi(3), dpi(4))
+			quickHover = emojiQuickButtonAt(x, y, qRects)
+		}
+		idx := -1
+		if len(ep.items) > 0 {
+			idx = emojiHitCellAt(ep.layout, ch.Viewport, ep.scrollY, x, y)
+		}
+		if quickHover != ep.quickHover || (idx >= 0 && idx != ep.hover) {
+			ep.quickHover = quickHover
+			if idx >= 0 {
+				// Mac cell onHover sets hovered = item and highlighted = index (line 285-286).
+				ep.hover = idx
+				ep.selected = idx
+			}
+			ep.redraw()
 		}
 	case wmMouseWheel:
+		ep.stopScrollAnim()
 		delta := int(int16(w >> 16 & 0xffff))
-		totalRows := (len(ep.items) + emojiPickerCols - 1) / emojiPickerCols
-		maxScroll := max(0, totalRows-emojiPickerVisibleRows)
-		ns := ep.scroll
+		ns := ep.scrollY
+		step := max(dpi(30), 1)
 		if delta < 0 {
-			ns += emojiPickerVisibleRows / 2
+			ns += step
 		} else if delta > 0 {
-			ns -= emojiPickerVisibleRows / 2
+			ns -= step
 		}
-		ep.scroll = clampInt(ns, 0, maxScroll)
-		invalidate(ep.hwnd)
+		ep.scrollY = clampEmojiListScrollY(ns, ep.layout.TotalH, ep.viewportH())
+		ep.redraw()
 		return 0
 	case wmActivate:
 		// Deactivating to any other window dismisses without stealing focus back.
@@ -566,6 +905,7 @@ func emojiPickerWndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		ep.close(false)
 		return 0
 	case wmDestroy:
+		ui32.NewProc("KillTimer").Call(h, emojiScrollTimerID)
 		return 0
 	case wmNcDestroy:
 		ep.cleanup()
@@ -612,25 +952,63 @@ func (p *panel) openEmojiPickerFor(mode string, targetID int, box uiRect) {
 	if err != nil || len(cats) == 0 {
 		cats = fallbackEmojiCatalog(insertEmojis)
 	}
-	winW, winH := emojiPickerWindowSize()
+
+	// Work area defaults to SPI_GETWORKAREA, then refined to the monitor under the trigger.
 	workL, workT, workW, workH := int32(0), int32(0), int32(1920), int32(1040)
 	var work uiRect
 	if r, _, _ := ui32.NewProc("SystemParametersInfoW").Call(0x30, 0, addr(&work), 0); r != 0 {
 		workL, workT = work.L, work.T
 		workW, workH = work.R-work.L, work.B-work.T
 	}
-	x, y := emojiPickerPlacement(box.L, box.T, box.R, box.B, winW, winH, workL, workT, workW, workH)
-	ensureEmojiPickerClass()
-	ep := &emojiPickerWindow{
-		owner:    p,
-		mode:     mode,
-		targetID: targetID,
-		cats:     cats,
-		catIndex: 0,
-		selected: 0,
-		hover:    -1,
+	if box.R <= box.L || box.B <= box.T {
+		var pb uiRect
+		ui32.NewProc("GetWindowRect").Call(p.h, addr(&pb))
+		box = uiRect{pb.L + 16, pb.B - 120, pb.L + 50, pb.B - 80}
 	}
-	ep.emojiFont = makePickerFont(dpi(20), 400, "Segoe UI Emoji")
+	if hm, _, _ := ui32.NewProc("MonitorFromRect").Call(addr(&box), 2); hm != 0 { // MONITOR_DEFAULTTONEAREST
+		mi := monitorInfoWin{Size: uint32(unsafe.Sizeof(monitorInfoWin{}))}
+		if ok, _, _ := ui32.NewProc("GetMonitorInfoW").Call(hm, addr(&mi)); ok != 0 && mi.Work.R > mi.Work.L && mi.Work.B > mi.Work.T {
+			workL, workT = mi.Work.L, mi.Work.T
+			workW, workH = mi.Work.R-mi.Work.L, mi.Work.B-mi.Work.T
+		}
+	}
+
+	pc := client(p.h)
+	widthLogical := emojiPickerWidthLogical(unscalePickerLogical(pc.R - pc.L))
+	maxGridLogical := emojiPickerMaxGridLogical(unscalePickerLogical(pc.B - pc.T))
+	ep := &emojiPickerWindow{
+		owner:          p,
+		mode:           mode,
+		targetID:       targetID,
+		cats:           cats,
+		catIndex:       0,
+		activeTab:      "smileys",
+		selected:       0,
+		hover:          -1,
+		widthLogical:   widthLogical,
+		maxGridLogical: maxGridLogical,
+		recent:         loadRecentEmojiFile(),
+		anchorBox:      box,
+		workArea:       uiRect{workL, workT, workL + workW, workT + workH},
+		quickHover:     -1,
+	}
+	var anims uint32
+	if ok, _, _ := ui32.NewProc("SystemParametersInfoW").Call(0x1042, 0, addr(&anims), 0); ok != 0 && anims == 0 {
+		ep.reduceMotion = true // SPI_GETCLIENTAREAANIMATION disabled
+	}
+	if p.reduceMotion {
+		ep.reduceMotion = true
+	}
+
+	ep.rebuildModel(true)
+	ch := ep.currentChrome()
+	ep.preferAbove = emojiPickerPreferAbove(box.L, box.T, box.R, box.B, ch.WindowW, ch.WindowH, workL, workT, workW, workH)
+	x, y := emojiPickerAnchoredPlacement(box.L, box.T, box.R, box.B, ch.WindowW, ch.WindowH, workL, workT, workW, workH, ep.preferAbove)
+
+	ensureEmojiPickerClass()
+	ep.emojiFont = makePickerFont(dpi(19), 400, "Segoe UI Emoji")
+	ep.tabEmojiFont = makePickerFont(dpi(14), 400, "Segoe UI Emoji")
+	ep.headerFont = makePickerFont(dpi(11), 600, "Microsoft YaHei UI")
 	ep.uiFont = panelFont
 	ep.boldFont = smallBoldFont
 	name := ptr("AffinityTogetherEmojiPicker")
@@ -640,21 +1018,20 @@ func (p *panel) openEmojiPickerFor(mode string, targetID int, box uiRect) {
 	}
 	hwnd, _, _ := createWnd.Call(
 		wsExToolWindow, addr(name), addr(ptr(winTitle)), wsPopup,
-		signed(x), signed(y), signed(winW), signed(winH),
+		signed(x), signed(y), signed(ch.WindowW), signed(ch.WindowH),
 		p.h, 0, appInstance, 0,
 	)
 	if hwnd == 0 {
-		gdi.NewProc("DeleteObject").Call(ep.emojiFont)
+		ep.destroyFonts()
 		return
 	}
 	ep.hwnd = hwnd
 	activeEmojiPicker = ep
-	ep.refilter()
 
-	sb := ep.searchBoxRect()
+	se := ch.SearchEdit
 	edit, _, _ := createWnd.Call(
 		0, addr(ptr("EDIT")), addr(ptr("")), wsChild|wsVisible|esAutoHScroll,
-		signed(sb.L+dpi(10)), signed(sb.T+dpi(5)), signed(sb.R-sb.L-dpi(20)), signed(dpi(22)),
+		signed(se.L), signed(se.T), signed(max(int32(8), se.R-se.L)), signed(max(int32(8), se.B-se.T)),
 		hwnd, emojiSearchControlID, appInstance, 0,
 	)
 	if edit != 0 {
@@ -667,7 +1044,7 @@ func (p *panel) openEmojiPickerFor(mode string, targetID int, box uiRect) {
 		orig, _, _ := procSetWindowLongPtrW.Call(edit, signed(gwlpWndProc), emojiSearchCallback)
 		ep.origEdit = orig
 	}
-	// Dark title/immersive attribute best-effort (popup has no caption).
+	// Immersive dark attribute off (picker is light surface per PanelPalette).
 	dark := int32(0)
 	dwm := syscall.NewLazyDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
 	if dwm.Find() == nil {
@@ -679,5 +1056,5 @@ func (p *panel) openEmojiPickerFor(mode string, targetID int, box uiRect) {
 	} else {
 		ui32.NewProc("SetFocus").Call(hwnd)
 	}
-	invalidate(hwnd)
+	ep.redraw()
 }

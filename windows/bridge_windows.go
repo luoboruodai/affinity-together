@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -17,28 +16,27 @@ type coreBridge struct {
 	cmd      *exec.Cmd
 	input    io.WriteCloser
 	commands chan map[string]any
+	stopCh   chan struct{}
+	stopped  bool
 	done     chan struct{}
-	lock     sync.Mutex
-	queue    []map[string]any
+	queue    *parityAuditBridgeQueue
 	window   uintptr
 }
 
+const createNoWindow = 0x08000000
+
 func (b *coreBridge) notify(m map[string]any) {
-	b.lock.Lock()
-	b.queue = append(b.queue, m)
-	first := len(b.queue) == 1
-	b.lock.Unlock()
-	if first {
+	if b.queue != nil && b.queue.push(m) && b.window != 0 {
 		postWnd.Call(b.window, 0x8001, 0, 0)
 	}
 }
 func (b *coreBridge) drain() []map[string]any {
-	b.lock.Lock()
-	defer b.lock.Unlock()
-	q := b.queue
-	b.queue = nil
-	return q
+	if b.queue == nil {
+		return nil
+	}
+	return b.queue.drain()
 }
+
 var (
 	advapi32            = syscall.NewLazyDLL("advapi32.dll")
 	procRegOpenKeyExW   = advapi32.NewProc("RegOpenKeyExW")
@@ -82,7 +80,7 @@ func regQueryRaw(root uintptr, subkey, name string) ([]byte, uint32, bool) {
 
 func regReadString(root uintptr, subkey, name string) string {
 	b, dt, ok := regQueryRaw(root, subkey, name)
-	if !ok || dt != 1 || len(b) < 2 { // REG_SZ only
+	if !ok || (dt != 1 && dt != 2) || len(b) < 2 { // REG_SZ or REG_EXPAND_SZ
 		return ""
 	}
 	n := len(b) / 2
@@ -115,7 +113,9 @@ func (b *coreBridge) start() error {
 	dir := filepath.Dir(file)
 	b.cmd = exec.Command(filepath.Join(dir, "runtime", "node.exe"), filepath.Join(dir, "resources", "core", "main.mjs"))
 	b.cmd.Dir = filepath.Join(dir, "resources")
-	b.cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	// HideWindow hides STARTUPINFO window; CREATE_NO_WINDOW additionally prevents
+	// a console host window from flashing when bundled node.exe is spawned.
+	b.cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	b.cmd.Env = buildProxyEnv(os.Environ(), readSystemProxy())
 	b.input, e = b.cmd.StdinPipe()
 	if e != nil {
@@ -129,10 +129,17 @@ func (b *coreBridge) start() error {
 		return e
 	}
 	b.commands = make(chan map[string]any, 128)
+	b.stopCh = make(chan struct{})
 	b.done = make(chan struct{})
+	b.queue = &parityAuditBridgeQueue{}
+	b.stopped = false
 	go func() {
 		writer := json.NewEncoder(b.input)
-		for msg := range b.commands {
+		for {
+			msg, ok := parityAuditNextCommand(b.commands, b.stopCh)
+			if !ok {
+				break
+			}
 			if err := writer.Encode(msg); err != nil {
 				break
 			}
@@ -160,25 +167,37 @@ func (b *coreBridge) start() error {
 	return nil
 }
 func (b *coreBridge) send(m map[string]any) {
-	if b.commands == nil {
+	if b.commands == nil || b.stopCh == nil {
+		return
+	}
+	// Never close b.commands: concurrent senders must never hit send-on-closed
+	// panic. Stopping closes stopCh, so blocked/future senders return promptly.
+	if !parityAuditCanSend(b.done, b.stopCh) {
 		return
 	}
 	select {
 	case <-b.done:
-		return
+	case <-b.stopCh:
 	case b.commands <- m:
 	}
 }
 func (b *coreBridge) stop() {
-	if b.commands == nil {
+	if b.commands == nil || b.stopCh == nil || b.cmd == nil || b.cmd.Process == nil || b.stopped {
 		return
 	}
-	close(b.commands)
+	// stop is only called from the main thread after the message loop exits.
+	b.stopped = true
+	select {
+	case <-b.stopCh:
+	default:
+		close(b.stopCh)
+	}
+	// EOF on stdin triggers core readline close -> graceful session.close.
+	_ = b.input.Close()
 	select {
 	case <-b.done:
 	case <-time.After(7 * time.Second):
 		_ = b.cmd.Process.Kill()
 		<-b.done
 	}
-	b.commands = nil
 }

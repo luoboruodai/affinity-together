@@ -269,6 +269,13 @@ func TestPeerActivityTextUsesOnlyRealActionActive(t *testing.T) {
 	if got := peerActivityText(three, "me"); !strings.Contains(got, "3 人") {
 		t.Fatalf("multi-active summary wrong: %q", got)
 	}
+	spectator := []map[string]any{
+		{"id": "s1", "name": "旁观", "actionActive": true, "spectator": true},
+		{"id": "r1", "name": "松弛", "actionActive": true, "relaxed": true},
+	}
+	if got := peerActivityText(spectator, "me"); got != "" {
+		t.Fatalf("spectator/relaxed peers must not surface in activity text: %q", got)
+	}
 }
 
 func TestBottomStackNoOverlapAcrossNarrowWidthsAndDPI(t *testing.T) {

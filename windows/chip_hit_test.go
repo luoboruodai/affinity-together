@@ -31,9 +31,9 @@ func TestS3ClosedPriorityAndRecoverActionGuard(t *testing.T) {
 	}
 	// Non-closed counterparts still expose recover so closed priority never kills real recovery.
 	openCases := []statusInput{
-		{Joined: true, Ready: true, PostError: "网络错误"},
-		{Joined: true, Ready: true, PausedStatus: "同步暂停"},
-		{Joined: true, Ready: true, Issue: "连接异常"},
+		{Joined: true, Ready: true, StateLoaded: true, PostError: "网络错误"},
+		{Joined: true, Ready: true, StateLoaded: true, PausedStatus: "同步暂停"},
+		{Joined: true, Ready: true, StateLoaded: true, Issue: "连接异常"},
 	}
 	for i, in := range openCases {
 		if !computeStatusBar(in).ShowRecover || !statusRecoverActionAllowed(in) {
@@ -41,14 +41,14 @@ func TestS3ClosedPriorityAndRecoverActionGuard(t *testing.T) {
 		}
 	}
 	// Real crosshair is exposed on normal joined bars and hidden for spectator/progress.
-	normalFlags := computeStatusRowActionFlags(statusInput{Joined: true, Ready: true, OnlineCount: 3}, "chat", 0)
+	normalFlags := computeStatusRowActionFlags(statusInput{Joined: true, Ready: true, StateLoaded: true, OnlineCount: 3}, "chat", 0)
 	if !normalFlags.ShowAlign || normalFlags.ShowMark || normalFlags.ShowRecover {
 		t.Fatalf("normal chat bar must show crosshair without extra buttons: %+v", normalFlags)
 	}
-	if !computeStatusRowActionFlags(statusInput{Joined: true, Ready: true}, "comments", 0).ShowMark {
+	if !computeStatusRowActionFlags(statusInput{Joined: true, Ready: true, StateLoaded: true}, "comments", 0).ShowMark {
 		t.Fatal("comment root normal bar keeps canvas point pin")
 	}
-	if computeStatusRowActionFlags(statusInput{Joined: true, Ready: true, Spectator: true}, "chat", 0).ShowAlign {
+	if computeStatusRowActionFlags(statusInput{Joined: true, Ready: true, StateLoaded: true, Spectator: true}, "chat", 0).ShowAlign {
 		t.Fatal("spectator must not get align crosshair")
 	}
 	if computeStatusRowActionFlags(statusInput{Joined: true, Ready: true, Stage: "syncing"}, "chat", 0).ShowAlign {

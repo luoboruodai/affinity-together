@@ -22,7 +22,11 @@ fs.mkdirSync(recordDirectory,{recursive:true});
 function run(...args){const r=spawnSync(driver,args.map(String),{encoding:'utf8',timeout:15000,windowsHide:true});if(r.status!==0)throw Error('Native probe failed '+args[0]+': '+r.status+' '+(r.stderr||''));return r.stdout.trim()}
 function rows(){return JSON.parse(run('dump',app.pid))}
 function button(id){return rows().find(row=>row.id===id)}
-async function until(read,message,timeout=30000){const end=Date.now()+timeout;while(Date.now()<end){try{const v=await read();if(v)return v}catch(error){if(Date.now()+400>=end)throw error}await delay(160)}throw Error('Timed out: '+message)}
+async function until(read,message,timeout=30000){const end=Date.now()+timeout;while(Date.now()<end){try{const v=await read();if(v)return v}catch(error){if(Date.now()+400>=end)throw error}await delay(160)}
+ let snapshot=null;try{if(app&&app.exitCode===null)snapshot={message,timeoutMs:timeout,controls:rows().map(row=>row.id===106?{...row,text:row.text?'[room input omitted]':'',length:(row.text||'').length}:row)}}catch(probeError){snapshot={message,probeError:String(probeError&&probeError.message||probeError)}}
+ const error=Error('Timed out: '+message);
+ if(snapshot){const slug=message.replace(/[^A-Za-z0-9_-]+/g,'-').slice(0,60);try{fs.writeFileSync(path.join(evidence,'timeout-'+slug+'.json'),JSON.stringify(snapshot,null,2))}catch{}error.snapshot=snapshot}
+ throw error}
 async function set(id,text){
  const file=path.join(evidence,'input-'+id+'.txt');fs.writeFileSync(file,text);let setting;
  try{setting=JSON.parse(run('set',app.pid,id,file));await until(()=>run('get',app.pid,id)===text,'native edit value '+id)}
@@ -96,7 +100,8 @@ try{
  await until(()=>button(125)?.text.includes('1 条未读'),'own-discussion reply notification');
  await until(()=>button(134)?.visible,'reply card appears within room');
  await delay(400);
- await until(()=>{const color=JSON.parse(run('pixel',app.pid,134,5,48));return color.r===44&&color.g===47&&color.b===49},'reply card actually paints above scrolling list');
+ // Mac cream surface #FCFBF7 (252,251,247); updated from the pre-parity dark card rgb(44,47,49) (explicit controller authorization).
+ await until(()=>{const color=JSON.parse(run('pixel',app.pid,134,5,48));return color.r===252&&color.g===251&&color.b===247},'reply card actually paints above scrolling list');
  await screen('09-reply-notice');
  await screen('09-reply-notice-desktop',app.pid,'desktop');
  click(125);await until(()=>button(129)?.visible,'reply history opens');

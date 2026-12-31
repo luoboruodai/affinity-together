@@ -1,0 +1,126 @@
+package main
+
+import (
+	"math"
+	"time"
+)
+
+// Pure motion models (no build tag, filename has no _windows suffix) so macOS go test runs them.
+
+type delayedFlag struct {
+	active    bool
+	visible   bool
+	startedAt time.Time
+	shownAt   time.Time
+}
+
+// update implements Mac PendingGlyph 300ms delay + 500ms minimum visibility rule.
+func (f *delayedFlag) update(active bool, now time.Time) bool {
+	if active {
+		if !f.active {
+			f.active = true
+			f.startedAt = now
+		}
+		if !f.visible && now.Sub(f.startedAt) >= 300*time.Millisecond {
+			f.visible = true
+			f.shownAt = now
+		}
+		return f.visible
+	}
+	f.active = false
+	if f.visible && now.Sub(f.shownAt) >= 500*time.Millisecond {
+		f.visible = false
+	}
+	return f.visible
+}
+
+func easeOutCubic(t float64) float64 {
+	t = math.Max(0, math.Min(1, t))
+	u := 1 - t
+	return 1 - u*u*u
+}
+
+type motionSpec struct {
+	enter, exit, offset, squash, damping, stagger float64
+}
+
+func motionSpecFor(kind string) motionSpec {
+	switch kind {
+	case "popover":
+		return motionSpec{0.36, 0.15, 6, 0.86, 28, 0.025}
+	case "navigation":
+		return motionSpec{0.24, 0.12, 8, 1, 32, 0.03}
+	case "toast":
+		return motionSpec{0.26, 0.14, 12, 0.96, 30, 0}
+	case "notice":
+		return motionSpec{0.28, 0.16, 12, 0.96, 30, 0.03}
+	case "activity", "mark":
+		return motionSpec{0.16, 0.14, 4, 0.97, 30, 0}
+	case "preview":
+		return motionSpec{0.14, 0.12, 4, 0.97, 30, 0}
+	}
+	return motionSpecFor("navigation")
+}
+
+func motionDurationSec(kind string, reduceMotion, exiting bool) float64 {
+	if reduceMotion {
+		return 0.15
+	}
+	v := motionSpecFor(kind)
+	if exiting {
+		return v.exit
+	}
+	return v.enter
+}
+
+func motionOffsetPx(kind string, reduceMotion bool) float64 {
+	if reduceMotion {
+		return 0
+	}
+	return motionSpecFor(kind).offset
+}
+
+// feedbackLifeAlpha ports CanvasFeedback.swift FeedbackLife.alpha.
+func feedbackLifeAlpha(now, start, end float64, hasEnd bool, exitAlpha float64, kind string, reduceMotion bool) float64 {
+	span := motionDurationSec(kind, reduceMotion, hasEnd)
+	if span <= 0 {
+		return 0
+	}
+	ref := start
+	if hasEnd {
+		ref = end
+	}
+	t := math.Max(0, math.Min(1, (now-ref)/span))
+	if !hasEnd {
+		return 1 - math.Pow(1-t, 3)
+	}
+	return math.Max(0, math.Min(1, exitAlpha*(1-t)))
+}
+
+func previewEntranceSample(elapsedSec float64, reduceMotion bool) (alpha, dy, scale float64) {
+	dur := motionDurationSec("preview", reduceMotion, false)
+	alphaDur := math.Max(0.08, dur*0.72)
+	ta := math.Max(0, math.Min(1, elapsedSec/alphaDur))
+	alpha = easeOutCubic(ta)
+	if reduceMotion {
+		return alpha, 0, 1
+	}
+	tm := math.Max(0, math.Min(1, elapsedSec/dur))
+	e := easeOutCubic(tm)
+	dy = motionOffsetPx("preview", false) * (1 - e)
+	scale = motionSpecFor("preview").squash + (1-motionSpecFor("preview").squash)*e
+	return alpha, dy, scale
+}
+
+func emptyEntranceSample(elapsedSec float64, reduceMotion bool) (alpha, dy float64) {
+	dur := 0.3
+	if reduceMotion {
+		dur = 0.15
+	}
+	t := math.Max(0, math.Min(1, elapsedSec/dur))
+	e := easeOutCubic(t)
+	if reduceMotion {
+		return e, 0
+	}
+	return e, 6 * (1 - e)
+}

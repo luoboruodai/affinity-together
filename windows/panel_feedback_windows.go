@@ -155,16 +155,47 @@ func (p *panel) saveViewport() {
 func (p *panel) roomMenu() {
 	menu, _, _ := ui32.NewProc("CreatePopupMenu").Call()
 	defer ui32.NewProc("DestroyMenu").Call(menu)
-	for _, item := range []struct {
-		id    int
-		title string
-	}{{alignID, "重新对齐画布"}, {leaveID, "离开房间"}, {900, "退出 Together"}} {
-		ui32.NewProc("AppendMenuW").Call(menu, 0, uintptr(item.id), addr(ptr(item.title)))
+	// Mac roomMenuSections: copy alternative tokens when present.
+	keys := make([]string, 0, len(p.alternatives))
+	for k := range p.alternatives {
+		keys = append(keys, k)
 	}
+	sort.Strings(keys)
+	const altMenuBase = 2000
+	for i, k := range keys {
+		title := strings.ReplaceAll("复制 "+k+" 令牌", "&", "&&")
+		ui32.NewProc("AppendMenuW").Call(menu, 0, uintptr(altMenuBase+i), addr(ptr(title)))
+	}
+	if len(keys) > 0 {
+		ui32.NewProc("AppendMenuW").Call(menu, 0x800, 0, 0) // MF_SEPARATOR
+	}
+	// S2MenuItem enabled flags: manual align needs overlay available & !spectator; leave disabled while leaving.
+	canvasOK := p.cvs != nil && p.cvs.available
+	alignFlags := uintptr(0)
+	if !canvasOK || p.spectator || p.leaving {
+		alignFlags = 0x1 // MF_GRAYED
+	}
+	leaveFlags := uintptr(0)
+	if p.leaving {
+		leaveFlags = 0x1
+	}
+	leaveTitle := "离开房间"
+	if p.leaving {
+		leaveTitle = "正在离开房间"
+	}
+	ui32.NewProc("AppendMenuW").Call(menu, alignFlags, uintptr(alignID), addr(ptr("两点框选对齐画布…")))
+	ui32.NewProc("AppendMenuW").Call(menu, leaveFlags, uintptr(leaveID), addr(ptr(leaveTitle)))
+	ui32.NewProc("AppendMenuW").Call(menu, 0x800, 0, 0)
+	ui32.NewProc("AppendMenuW").Call(menu, 0, 900, addr(ptr("退出 Together")))
 	var r uiRect
 	ui32.NewProc("GetWindowRect").Call(p.controls[roomMenuID], addr(&r))
 	action, _, _ := ui32.NewProc("TrackPopupMenu").Call(menu, 0x128, signed(r.R), signed(r.B+dpi(8)), 0, p.h, 0)
-	if action == 900 {
+	if action >= altMenuBase && int(action-altMenuBase) < len(keys) {
+		tok := p.alternatives[keys[int(action-altMenuBase)]]
+		if clipboard(p.h, tok) {
+			p.tell("已复制房间令牌")
+		}
+	} else if action == 900 {
 		ui32.NewProc("PostMessageW").Call(p.h, 0x10, 0, 0)
 	} else if action != 0 {
 		p.action(int(action))
@@ -226,7 +257,7 @@ func (p *panel) layoutFeedback() {
 		}
 	}
 	showInfo := p.infoOpen && issueText != "" && !p.historyOpen
-	canResume := p.status != "" && !p.closed || p.issue != "" && !p.closed
+	canResume := statusRecoverActionAllowed(p.statusBarInput())
 	for _, id := range []int{infoSurfaceID, infoTextID, infoCloseID} {
 		show(p.controls[id], showInfo)
 	}
@@ -310,6 +341,9 @@ func (p *panel) layoutFeedback() {
 func (p *panel) notificationAction(id int) {
 	if id == historyID {
 		p.historyOpen = !p.historyOpen
+		if p.historyOpen {
+			p.infoOpen = false
+		}
 		p.historyRows()
 		p.layoutFeedback()
 		return
@@ -389,7 +423,9 @@ func (p *panel) statusBarInput() statusInput {
 	return statusInput{
 		Joined: p.joined, Ready: p.ready, Busy: p.busy, Recovering: p.recovering,
 		Spectator: p.spectator, Closed: p.closed, Aligned: aligned,
-		PausedStatus: p.status, Issue: p.issue, Stage: p.stage, AlignHint: alignHint,
+		Leaving: p.leaving, StateLoaded: p.stateLoaded,
+		PausedStatus: p.paused, NetStatus: p.status, Issue: p.issue,
+		Stage: p.stage, SyncStage: p.syncStage, AlignHint: alignHint,
 		PostError: postErr, Notice: p.notice, OnlineCount: len(p.peers),
 		TransferLoaded: p.transferLoaded, TransferTotal: p.transferTotal, TransferETA: p.transferETA,
 	}
@@ -404,12 +440,18 @@ func (p *panel) statusRowActions() statusRowActionFlags {
 func (p *panel) layoutStatusRowControls(status tasteRect) {
 	flags := p.statusRowActions()
 	st := p.currentStatusBar()
-	boundsKey := fmt.Sprintf("%d/%d/%d/%d/%v/%v/%v/%s", status.L, status.T, status.R, status.B, flags.ShowMark, flags.ShowAlign, flags.ShowRecover, st.RecoverLabel)
+	boundsKey := fmt.Sprintf("%d/%d/%d/%d/%v/%v/%v/%v/%s", status.L, status.T, status.R, status.B, flags.ShowMark, flags.ShowAlign, flags.ShowRecover, flags.ShowCancel, st.RecoverLabel)
 	if boundsKey != p.statusLayoutSig {
 		p.statusLayoutSig = boundsKey
 		h := max(int32(1), status.B-status.T)
 		right := status.R
-		btnH := max(int32(16), min(dpi(20), h-2))
+		btnH := max(int32(16), min(dpi(22), h-2))
+		if flags.ShowCancel {
+			cw := dpi(48)
+			right -= cw
+			move(p.controls[cancelID], right, status.T+(h-btnH)/2, cw, btnH)
+			right -= dpi(4)
+		}
 		if flags.ShowRecover {
 			recW := dpi(48)
 			right -= recW
@@ -427,33 +469,51 @@ func (p *panel) layoutStatusRowControls(status tasteRect) {
 			right -= dpi(4)
 		}
 		move(p.controls[statusID], status.L, status.T, max(int32(1), right-status.L), h)
-		show(p.controls[statusID], true)
 	}
+	// render() hides all controls up front; visibility must be restored every pass,
+	// not only when the layout signature changed (K3.1 P1-1).
+	show(p.controls[statusID], true)
 	p.text(retryID, st.RecoverLabel)
+	p.text(cancelID, "取消")
 	p.text(statusAlignID, "对齐画布")
 	show(p.controls[retryID], flags.ShowRecover)
 	show(p.controls[statusAlignID], flags.ShowAlign)
 	show(p.controls[markID], flags.ShowMark)
+	show(p.controls[cancelID], flags.ShowCancel)
+	enabled(p.controls[cancelID], p.busy)
 	enabled(p.controls[statusAlignID], !p.closed && !p.spectator && !p.leaving)
 }
 
 func (p *panel) layoutLobbyStatus(w int32) {
-	stBox, cancelBox := lobbyStatusBounds(w, p.joining, p.busy, dpi)
-	boundsKey := fmt.Sprintf("lobby/%d/%d/%d/%d/%v", stBox.L, stBox.T, stBox.R, stBox.B, p.busy)
+	ll := lobbyLayout(w, p.joining, p.busy, p.inviteIssue != "", dpi)
+	stBox, cancelBox := ll.StatusBar, ll.CancelBtn
+	boundsKey := fmt.Sprintf("lobby/%d/%d/%d/%d/%v/%v", stBox.L, stBox.T, stBox.R, stBox.B, p.busy, p.inviteIssue != "")
 	if boundsKey != p.statusLayoutSig {
 		p.statusLayoutSig = boundsKey
 		move(p.controls[statusID], stBox.L, stBox.T, max(int32(1), stBox.R-stBox.L), stBox.B-stBox.T)
-		show(p.controls[statusID], true)
 		move(p.controls[cancelID], cancelBox.L, cancelBox.T, cancelBox.R-cancelBox.L, cancelBox.B-cancelBox.T)
 	}
+	show(p.controls[statusID], true)
 	show(p.controls[cancelID], p.busy)
+	enabled(p.controls[cancelID], p.busy)
+	p.text(cancelID, "取消")
 }
 
-var statusMonoFont uintptr
+var (
+	statusMonoFont    uintptr
+	statusMonoFontDPI int32
+)
 
+// monoFontOnce caches one Consolas handle per current DPI scale (UI thread only).
 func monoFontOnce() uintptr {
-	if statusMonoFont == 0 {
-		statusMonoFont, _, _ = gdi.NewProc("CreateFontW").Call(signed(-dpi(11)), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, addr(ptr("Consolas")))
+	if statusMonoFont == 0 || statusMonoFontDPI != unitScale {
+		old := statusMonoFont
+		f, _, _ := gdi.NewProc("CreateFontW").Call(signed(-dpi(11)), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, addr(ptr("Consolas")))
+		statusMonoFont = f
+		statusMonoFontDPI = unitScale
+		if old != 0 {
+			gdi.NewProc("DeleteObject").Call(old)
+		}
 	}
 	return statusMonoFont
 }
@@ -461,29 +521,27 @@ func monoFontOnce() uintptr {
 func (p *panel) drawStatusBar(dc uintptr, r uiRect) {
 	fill(dc, r, bg)
 	st := p.currentStatusBar()
-	rightReserve := statusRightReserve(false, false, dpi)
-	bar := uiRect{r.L, r.T + dpi(1), r.R, r.B - dpi(1)}
+	bar := uiRect{r.L, r.T, r.R, r.B}
 	barH := max(int32(4), bar.B-bar.T)
 	_, cy := (bar.L+bar.R)/2, (bar.T+bar.B)/2
 
 	if st.Kind == "progress" {
+		roundedBorder(dc, bar, cSurface, cHairline, barH/2, dpi(1))
+		inner := uiRect{bar.L + dpi(1), bar.T + dpi(1), bar.R - dpi(1), bar.B - dpi(1)}
+		trackW := max(int32(0), inner.R-inner.L)
+		ih := max(int32(2), inner.B-inner.T)
 		saved, _, _ := gdi.NewProc("SaveDC").Call(dc)
-		region, _, _ := gdi.NewProc("CreateRoundRectRgn").Call(signed(bar.L), signed(bar.T), signed(bar.R), signed(bar.B), signed(barH), signed(barH))
+		region, _, _ := gdi.NewProc("CreateRoundRectRgn").Call(signed(inner.L), signed(inner.T), signed(inner.R), signed(inner.B), signed(ih), signed(ih))
 		gdi.NewProc("ExtSelectClipRgn").Call(dc, region, 1)
-		fill(dc, bar, cRaised)
 		if st.Indeterminate {
-			segW := max(dpi(40), int32(float64(bar.R-bar.L)*0.34))
-			segX := bar.L
-			if !p.reduceMotion {
-				span := (bar.R - bar.L) + 2*segW
-				phase := float64(time.Now().UnixMilli()%1600) / 1600
-				segX = bar.L - segW + int32(phase*float64(span))
-			}
-			fill(dc, uiRect{segX, bar.T, segX + segW, bar.B}, cAccentFill)
+			phase := statusIndeterminatePhase(time.Now().UnixMilli())
+			segX, segW := statusIndeterminateSegment(trackW, phase, p.reduceMotion, dpi)
+			segL := inner.L + segX
+			fill(dc, uiRect{segL, inner.T, min(inner.R, segL+segW), inner.B}, blend(cSurface, cAccentFill, 0.5))
 		} else {
-			fillW := int32(math.Round(float64(bar.R-bar.L) * st.Progress))
+			fillW := int32(math.Round(float64(trackW) * st.Progress))
 			if fillW > 0 {
-				fill(dc, uiRect{bar.L, bar.T, min(bar.R, bar.L+max(dpi(4), fillW)), bar.B}, cAccentFill)
+				fill(dc, uiRect{inner.L, inner.T, min(inner.R, inner.L+fillW), inner.B}, blend(cSurface, cAccentFill, 0.72))
 			}
 		}
 		gdi.NewProc("RestoreDC").Call(dc, saved)
@@ -496,13 +554,12 @@ func (p *panel) drawStatusBar(dc uintptr, r uiRect) {
 			}
 			rightText += st.ETAText
 		}
-		mono := monoFontOnce()
-		rf := mono
+		rf := monoFontOnce()
 		if rf == 0 {
 			rf = smallFont
 		}
 		measure := func(s string) int32 { return captionWidthWithFont(dc, s, rf) }
-		lt, rt := statusProgressTextRects(tasteRect{bar.L, bar.T, bar.R, bar.B}, rightText, dpi(12), rightReserve+dpi(2), measure, dpi)
+		lt, rt := statusProgressTextRects(tasteRect{bar.L, bar.T, bar.R, bar.B}, rightText, dpi(12), dpi(12), measure, dpi)
 		leftBox, rightBox := uiRect{lt.L, lt.T, lt.R, lt.B}, uiRect{rt.L, rt.T, rt.R, rt.B}
 		label(dc, st.Text, &leftBox, smallFont, cInk, 0x24|0x8000)
 		if rightText != "" && rightBox.R > rightBox.L+dpi(8) {
@@ -512,18 +569,19 @@ func (p *panel) drawStatusBar(dc uintptr, r uiRect) {
 	}
 
 	if st.Kind == "issue" {
-		roundedBorder(dc, bar, cCoralSoft, cCoralSoft, barH/2, dpi(1))
+		borderCol := blend(cCoralSoft, cCoralFill, 0.35)
+		roundedBorder(dc, bar, cCoralSoft, borderCol, dpi(10), dpi(1))
 		ix := bar.L + dpi(10)
-		iconBox := uiRect{ix, cy - dpi(7), ix + dpi(14), cy + dpi(7)}
-		drawKubaiOr(dc, "circle-alert", "ink", iconBox, func() {
-			drawWarnIcon(dc, ix+dpi(7), cy, cCoralInk)
-		})
-		tr := uiRect{iconBox.R + dpi(6), bar.T, max(iconBox.R+dpi(6), bar.R-rightReserve), bar.B}
-		flags := uint32(0x24 | 0x8000)
-		if !p.joined {
-			flags = 0x10 | 0x8000
+		iconBox := uiRect{ix, cy - dpi(6), ix + dpi(13), cy + dpi(7)}
+		iconName := st.Icon
+		if iconName == "" {
+			iconName = "circle-alert"
 		}
-		label(dc, st.Text, &tr, smallFont, cCoralInk, flags)
+		drawKubaiIconColorOr(dc, iconName, cCoralInk, iconBox, func() {
+			drawWarnIcon(dc, ix+dpi(6), cy, cCoralInk)
+		})
+		tr := uiRect{iconBox.R + dpi(6), bar.T, max(iconBox.R+dpi(6), bar.R-dpi(10)), bar.B}
+		label(dc, st.Text, &tr, smallFont, cCoralInk, 0x24|0x8000)
 		return
 	}
 
@@ -533,26 +591,23 @@ func (p *panel) drawStatusBar(dc uintptr, r uiRect) {
 		return
 	}
 
-	roundedBorder(dc, bar, cSurface, cHairline, barH/2, dpi(1))
-	textL := bar.L + dpi(12)
+	rounded(dc, bar, blend(bg, cRaised, 0.72), dpi(10))
+	textL := bar.L + dpi(10)
 	if st.Icon != "" {
-		ib := uiRect{bar.L + dpi(10), cy - dpi(7), bar.L + dpi(24), cy + dpi(7)}
-		drawKubaiOr(dc, st.Icon, "accent", ib, func() {
+		ib := uiRect{bar.L + dpi(10), cy - dpi(6), bar.L + dpi(23), cy + dpi(7)}
+		drawKubaiIconColorOr(dc, st.Icon, cAccentText, ib, func() {
 			drawScopeIcon(dc, (ib.L+ib.R)/2, cy, cAccentText)
 		})
-		textL = ib.R + dpi(6)
+		textL = ib.R + dpi(7)
 	} else if st.Dot {
 		dotColor := cOnline
 		if !st.DotOnline {
 			dotColor = cSecondary
 		}
-		drawCircle(dc, bar.L+dpi(13), cy-dpi(3), dpi(6), dotColor, 0, 0)
+		drawCircle(dc, bar.L+dpi(11), cy-dpi(3), dpi(7), dotColor, cSurface, dpi(1))
 		textL = bar.L + dpi(25)
 	}
-	infoBox := uiRect{bar.R - dpi(22), cy - dpi(7), bar.R - dpi(8), cy + dpi(7)}
-	drawKubaiOr(dc, "info", "muted", infoBox, nil)
-	rightReserve = max(rightReserve, dpi(28))
-	tr := uiRect{textL, bar.T, max(textL, bar.R-rightReserve), bar.B}
+	tr := uiRect{textL, bar.T, max(textL, bar.R-dpi(8)), bar.B}
 	label(dc, st.Text, &tr, smallFont, cInk, 0x24|0x8000)
 }
 
@@ -563,7 +618,17 @@ func (p *panel) currentEmptySpecAndLayout(area uiRect) (emptyStateSpec, emptySta
 	}
 	canvasOK := p.cvs != nil && p.cvs.available && !p.spectator
 	spec := buildEmptyState(kind, "", p.spectator, canvasOK)
+	if p.thread > 0 {
+		spec = threadReplyTailSpec(0)
+	}
 	l := emptyStateRects(area.R-area.L, area.B-area.T, spec, dpi)
+	if spec.Kind == "row" {
+		l.Badge, l.Icon, l.Primary, l.Secondary = tasteRect{}, tasteRect{}, tasteRect{}, tasteRect{}
+		left := dpi(16)
+		l.Title = tasteRect{left, dpi(10), max(left, area.R-area.L-dpi(16)), dpi(32)}
+	}
+	_, dy := emptyEntranceSample(time.Since(p.emptySince).Seconds(), p.reduceMotion)
+	l = shiftEmptyLayout(l, 0, int32(math.Round(dy*float64(dpi(12))/12.0)))
 	return spec, shiftEmptyLayout(l, area.L, area.T)
 }
 
@@ -579,30 +644,53 @@ func drawEmptyIconFallback(dc uintptr, name string, r uiRect) {
 
 func (p *panel) drawEmptyState(dc uintptr, area uiRect) {
 	spec, l := p.currentEmptySpecAndLayout(area)
-	badgeFill, tint := cMineChip, "accent"
-	if spec.Kind == "spectator" || spec.Kind == "activity" {
-		badgeFill, tint = cRaised, "muted"
+	alpha := 1.0
+	if !p.emptySince.IsZero() {
+		alpha, _ = emptyEntranceSample(time.Since(p.emptySince).Seconds(), p.reduceMotion)
 	}
-	drawCircle(dc, l.Badge.L, l.Badge.T, l.Badge.R-l.Badge.L, badgeFill, 0, 0)
-	iconBox := tasteToUIRect(l.Icon)
-	drawKubaiOr(dc, spec.Icon, tint, iconBox, func() { drawEmptyIconFallback(dc, spec.Icon, iconBox) })
-	tf := panelBoldFont
+	fade := func(c uint32) uint32 { return blend(bg, c, alpha) }
+	if spec.Kind == "row" {
+		tr := uiRect{l.Title.L, l.Title.T, l.Title.R, l.Title.B}
+		label(dc, spec.Title, &tr, smallFont, fade(cSecondary), 0x24|0x8000)
+		return
+	}
+	tileFill := blend(bg, cAccentFill, 0.3)
+	radius := dpi(18)
 	if spec.Compact {
-		tf = smallBoldFont
+		radius = dpi(14)
 	}
+	badgeBox := tasteToUIRect(l.Badge)
+	roundedBorder(dc, badgeBox, fade(tileFill), fade(cHairline), radius, dpi(1))
+	iconBox := tasteToUIRect(l.Icon)
+	tint := "accent"
+	if spec.Icon != "" {
+		drawKubaiOr(dc, spec.Icon, tint, iconBox, func() { drawEmptyIconFallback(dc, spec.Icon, iconBox) })
+	}
+	tf := macCachedFont(14, 600)
+	if spec.Compact {
+		tf = macCachedFont(13, 600)
+	}
+	descFont := macCachedFont(12, 400)
+	btnFont := macCachedFont(12, 600)
 	tr := uiRect{l.Title.L, l.Title.T, l.Title.R, l.Title.B}
-	label(dc, spec.Title, &tr, tf, cInk, 0x25|0x8000)
-	dr := uiRect{l.Desc.L, l.Desc.T, l.Desc.R, l.Desc.B}
-	label(dc, spec.Desc, &dr, smallFont, cSecondary, 0x25|0x8000)
+	label(dc, spec.Title, &tr, tf, fade(cInk), 0x25|0x8000)
+	if l.Desc.B > l.Desc.T {
+		dr := uiRect{l.Desc.L, l.Desc.T, l.Desc.R, l.Desc.B}
+		label(dc, spec.Desc, &dr, descFont, fade(cSecondary), 0x10|0x01)
+	}
 	if spec.PrimaryLabel != "" && l.Primary.R > l.Primary.L {
 		br := uiRect{l.Primary.L, l.Primary.T, l.Primary.R, l.Primary.B}
-		rounded(dc, br, cAccentFill, (br.B-br.T)/2)
-		label(dc, spec.PrimaryLabel, &br, smallFont, cInk, 0x25)
+		if spec.PrimaryEnabled {
+			rounded(dc, br, fade(cAccentFill), (br.B-br.T)/2)
+			label(dc, spec.PrimaryLabel, &br, btnFont, fade(cInk), 0x25)
+		} else {
+			roundedBorder(dc, br, fade(cRaised), fade(cHairline), (br.B-br.T)/2, dpi(1))
+			label(dc, spec.PrimaryLabel, &br, btnFont, fade(cSecondary), 0x25)
+		}
 	}
 	if spec.SecondaryLabel != "" && l.Secondary.R > l.Secondary.L {
 		br := uiRect{l.Secondary.L, l.Secondary.T, l.Secondary.R, l.Secondary.B}
-		roundedBorder(dc, br, cSurface, cHairline, (br.B-br.T)/2, dpi(1))
-		label(dc, spec.SecondaryLabel, &br, smallFont, cAccentText, 0x25)
+		label(dc, spec.SecondaryLabel, &br, descFont, fade(cAccentText), 0x25)
 	}
 }
 
@@ -614,7 +702,7 @@ func (p *panel) handleEmptyAction(action string) {
 			p.refresh()
 		}
 	case "switch-chat":
-		p.action(chatID)
+		p.switchToChatKeepingDraft()
 	case "switch-comments":
 		p.action(commentsID)
 	case "focus-draft":

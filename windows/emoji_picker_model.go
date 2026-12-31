@@ -150,24 +150,53 @@ func loadEmojiCatalog() ([]emojiCategory, string, error) {
 	return nil, "", lastErr
 }
 
+// emojiCategoryZh mirrors EmojiCatalog.zhLabels in EmojiPicker.swift:21-25.
 func emojiCategoryZh(id string) string {
 	switch id {
 	case "smileys":
-		return "表情"
+		return "笑脸"
 	case "people":
-		return "人物"
+		return "人物手势"
 	case "nature":
-		return "自然"
+		return "动物自然"
 	case "food":
-		return "美食"
+		return "美食饮品"
 	case "activity":
-		return "活动"
+		return "活动运动"
 	case "travel":
-		return "旅行"
+		return "旅行交通"
 	case "objects":
-		return "物品"
+		return "物品生活"
 	case "symbols":
-		return "符号"
+		return "符号爱心"
+	case "recent":
+		return "最近使用"
+	case "results":
+		return "搜索结果"
+	}
+	return ""
+}
+
+// emojiCategorySearchAliases keeps colloquial category words searchable even
+// when the visible section header uses Mac's full zh label (e.g. 笑脸 / 表情).
+func emojiCategorySearchAliases(id string) string {
+	switch id {
+	case "smileys":
+		return "表情 笑脸 情绪"
+	case "people":
+		return "人物 手势 身体"
+	case "nature":
+		return "自然 动物 植物"
+	case "food":
+		return "美食 食物 饮品 水果"
+	case "activity":
+		return "活动 运动 游戏"
+	case "travel":
+		return "旅行 交通 出行 地点"
+	case "objects":
+		return "物品 生活 日常"
+	case "symbols":
+		return "符号 爱心 标志"
 	}
 	return ""
 }
@@ -223,6 +252,58 @@ var emojiChineseKeywords = map[string]string{
 	"好":  "ok hand thumbs up check",
 	"OK": "ok hand",
 	"对":  "check mark",
+	// Remaining EmojiPicker.swift:27-39 zhKeywords not already covered above.
+	"心形": "heart",
+	"爱心": "heart love",
+	"哭泣": "cry sob tears",
+	"兔子": "rabbit bunny",
+	"兔":  "rabbit bunny",
+	"熊":  "bear",
+	"草":  "plant herb leaf",
+	"水":  "water drop",
+	"雨":  "rain umbrella cloud",
+	"雪":  "snow snowman",
+	"吃":  "apple burger food pizza cake",
+	"喝":  "coffee tea beer drink",
+	"耶":  "victory hand",
+	"握":  "handshake",
+	"亲":  "kiss",
+	"家":  "house home",
+	"太阳": "sun",
+	"月亮": "moon",
+	"生日": "birthday cake gift",
+	"礼":  "gift present",
+	"叉":  "cross x mark",
+	"惊":  "scream astonished wow",
+	"累":  "tired weary sleepy",
+}
+
+// emojiZhKeywordTerms expands all Chinese keyword keys contained in q (Mac
+// EmojiPicker.swift:70 substring rule), with deterministic longest-first order.
+func emojiZhKeywordTerms(q string) []string {
+	keys := make([]string, 0, len(emojiChineseKeywords))
+	for k := range emojiChineseKeywords {
+		if k != "" && strings.Contains(q, k) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len([]rune(keys[i])) != len([]rune(keys[j])) {
+			return len([]rune(keys[i])) > len([]rune(keys[j]))
+		}
+		return keys[i] < keys[j]
+	})
+	seen := map[string]bool{}
+	terms := []string{}
+	for _, k := range keys {
+		for _, t := range strings.Fields(emojiChineseKeywords[k]) {
+			if t != "" && !seen[t] {
+				seen[t] = true
+				terms = append(terms, t)
+			}
+		}
+	}
+	return terms
 }
 
 func normalizeEmojiQuery(s string) string {
@@ -281,11 +362,9 @@ func filterEmoji(cats []emojiCategory, catIndex int, query string) []emojiEntry 
 		return out
 	}
 	compactQ := compactEmojiName(q)
-	terms := []string{}
-	if kw, ok := emojiChineseKeywords[q]; ok {
-		terms = strings.Fields(kw)
-	} else if upper, ok := emojiChineseKeywords[strings.ToUpper(query)]; ok {
-		terms = strings.Fields(upper)
+	terms := emojiZhKeywordTerms(q)
+	if upper, ok := emojiChineseKeywords[strings.ToUpper(query)]; ok {
+		terms = append(terms, strings.Fields(upper)...)
 	}
 	terms = append(terms, compactQ)
 	type scored struct {
@@ -294,11 +373,15 @@ func filterEmoji(cats []emojiCategory, catIndex int, query string) []emojiEntry 
 		order int
 	}
 	matches := []scored{}
+	seenEmoji := map[string]bool{} // Mac EmojiCatalog.search dedupes by emoji (line 71).
 	order := 0
 	for ci, c := range cats {
 		label := emojiCategoryShortLabel(c)
-		catText := strings.ToLower(c.Label + " " + c.ID + " " + label)
+		catText := strings.ToLower(c.Label + " " + c.ID + " " + label + " " + emojiCategorySearchAliases(c.ID))
 		for _, it := range c.Items {
+			if seenEmoji[it.Emoji] {
+				continue
+			}
 			e := emojiEntry{Emoji: it.Emoji, Name: it.Name, Category: ci, CatLabel: label}
 			rank := emojiEntryRank(e, q, compactQ, terms)
 			if rank < 0 && q != "" && (strings.Contains(e.Emoji, q) || strings.Contains(catText, q)) {
@@ -306,6 +389,7 @@ func filterEmoji(cats []emojiCategory, catIndex int, query string) []emojiEntry 
 			}
 			if rank >= 0 {
 				matches = append(matches, scored{e, rank, order})
+				seenEmoji[it.Emoji] = true
 			}
 			order++
 		}
@@ -467,10 +551,11 @@ func emojiModeBannerText(mode string) string {
 }
 
 func emojiSearchHint(mode string) string {
+	// Exact TextField placeholders from EmojiPicker.swift:247.
 	if emojiQuickBarVisible(mode) {
-		return "搜索表情 · 回应这条消息…"
+		return "回应这条消息：搜索表情…"
 	}
-	return "搜索表情 · 插入到输入框…"
+	return "插入到输入框：搜索表情…"
 }
 
 // emojiPickerPreviewHint returns the Chinese action label for a valid selected item.
@@ -964,6 +1049,9 @@ func peerActivityText(peers []map[string]any, selfID string) string {
 		if !mapBool(p, "actionActive") {
 			continue
 		}
+		if mapBool(p, "spectator") || mapBool(p, "relaxed") {
+			continue
+		}
 		id := mapText(p, "id")
 		if id == "" || id == selfID {
 			continue
@@ -1174,16 +1262,18 @@ func emojiQuickAt(x, y int32, bar emojiRect, count int) int {
 	return idx
 }
 
+// Empty-result tile & clear pill fit inside Mac's minimum 112pt viewport
+// (EmojiPicker.swift:156,171) while keeping badge strictly above clear button.
 func emojiClearSearchRect(grid emojiRect, scale func(int32) int32) emojiRect {
 	cx := (grid.L + grid.R) / 2
-	half := scale(48)
-	return emojiRect{cx - half, grid.T + scale(126), cx + half, grid.T + scale(154)}
+	half := scale(44)
+	return emojiRect{cx - half, grid.T + scale(82), cx + half, grid.T + scale(108)}
 }
 
 func emojiSearchBadgeRect(grid emojiRect, scale func(int32) int32) emojiRect {
 	cx := (grid.L + grid.R) / 2
-	half := scale(20)
-	return emojiRect{cx - half, grid.T + scale(34), cx + half, grid.T + scale(74)}
+	half := scale(18)
+	return emojiRect{cx - half, grid.T + scale(14), cx + half, grid.T + scale(50)}
 }
 
 func presenceStackMetrics(count int) (avatarSide, haloPad, step, total int32) {
