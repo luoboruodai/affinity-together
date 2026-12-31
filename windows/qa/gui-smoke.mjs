@@ -60,7 +60,7 @@ const mock=spawn(process.execPath,[path.join(here,'mock-affinity.mjs'),evidence]
 const mockLog=fs.createWriteStream(path.join(evidence,'mock-affinity.log'));mock.stdout.pipe(mockLog);mock.stderr.pipe(mockLog);
 try{
  await until(()=>fs.existsSync(path.join(evidence,'mock-ready.json')),'loopback MCP fixture');
- app=spawn(exe,[],{stdio:'ignore',windowsHide:false});
+ app=spawn(exe,[],{stdio:'ignore',windowsHide:false,env:{...process.env,TOGETHER_NO_TRAY:'1'}}); // WM_CLOSE must quit for QA driver close; tray hide covered separately (manual/device verification)
  await until(()=>rows().some(row=>row.id===101&&row.visible),'installed native lobby');
  await set(104,'Windows CI');
  await screen('01-installed-join');

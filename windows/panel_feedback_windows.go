@@ -184,6 +184,32 @@ func (p *panel) roomMenu() {
 		leaveTitle = "正在离开房间"
 	}
 	ui32.NewProc("AppendMenuW").Call(menu, alignFlags, uintptr(alignID), addr(ptr("两点框选对齐画布…")))
+	vfItems := p.vfRoomMenuItems()
+	ui32.NewProc("AppendMenuW").Call(menu, 0x800, 0, 0)
+	vfShown := map[int]vfMenuItem{}
+	for idx, it := range vfItems {
+		switch it.Kind {
+		case "manual-align":
+			continue // the alignID entry above already covers manual two-point alignment
+		case "separator":
+			ui32.NewProc("AppendMenuW").Call(menu, 0x800, 0, 0)
+			continue
+		case "header":
+			flags := uintptr(0x1) // MF_GRAYED
+			ui32.NewProc("AppendMenuW").Call(menu, flags, 0, addr(ptr(strings.ReplaceAll(it.Label, "&", "&&"))))
+			continue
+		}
+		cmdID := vfRoomMenuBase + idx
+		flags := uintptr(0)
+		if !it.Enabled {
+			flags |= 0x1
+		}
+		if it.Checked {
+			flags |= 0x8
+		}
+		vfShown[cmdID] = it
+		ui32.NewProc("AppendMenuW").Call(menu, flags, uintptr(cmdID), addr(ptr(strings.ReplaceAll(it.Label, "&", "&&"))))
+	}
 	ui32.NewProc("AppendMenuW").Call(menu, leaveFlags, uintptr(leaveID), addr(ptr(leaveTitle)))
 	ui32.NewProc("AppendMenuW").Call(menu, 0x800, 0, 0)
 	ui32.NewProc("AppendMenuW").Call(menu, 0, 900, addr(ptr("退出 Together")))
@@ -195,8 +221,11 @@ func (p *panel) roomMenu() {
 		if clipboard(p.h, tok) {
 			p.tell("已复制房间令牌")
 		}
+	} else if it, ok := vfShown[int(action)]; ok {
+		p.vfDispatch(it)
 	} else if action == 900 {
-		ui32.NewProc("PostMessageW").Call(p.h, 0x10, 0, 0)
+		// Real exit (with confirmation while in a room); closing the window hides to tray instead.
+		p.requestQuit(true)
 	} else if action != 0 {
 		p.action(int(action))
 	}
@@ -428,6 +457,7 @@ func (p *panel) statusBarInput() statusInput {
 		Stage: p.stage, SyncStage: p.syncStage, AlignHint: alignHint,
 		PostError: postErr, Notice: p.notice, OnlineCount: len(p.peers),
 		TransferLoaded: p.transferLoaded, TransferTotal: p.transferTotal, TransferETA: p.transferETA,
+		FollowName: p.vfFollowingName(), FollowStatus: p.vfStatusText(),
 	}
 }
 

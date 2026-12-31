@@ -240,6 +240,9 @@ type canvas struct {
 	qaNow        time.Time
 	reduceMotion bool
 	previewBodyH int32
+	// View-follow bookkeeping: own synthetic wheel drives must not look like user zooms.
+	ownDriveUntil   time.Time
+	userWheelNotOwn bool
 }
 
 func canvasSystemReduceMotion() bool {
@@ -523,7 +526,16 @@ func (c *canvas) tick() {
 	c.frames++
 	if c.viewChanged {
 		c.viewChanged = false
-		c.reset("视图已缩放或平移，请重新对齐画布")
+		reason := "视图已缩放或平移，请重新对齐画布"
+		if ui.vf != nil {
+			if _, following := ui.vf.following(); following {
+				ui.vf.stopFollowing("已退出跟随：你手动缩放或平移了视图")
+				ui.vfDirty = true
+				ui.tell("已退出跟随：检测到你手动缩放/平移了 Affinity 视图")
+				reason = "已退出跟随：手动缩放或平移了视图"
+			}
+		}
+		c.reset(reason)
 		return
 	}
 	var p canPoint
@@ -1372,7 +1384,11 @@ var canMouseCallback = syscall.NewCallback(func(code int32, message uintptr, dat
 		p := *(*canPoint)(unsafe.Pointer(data))
 		for c := range canHookTargets {
 			if c.aligned && c.rect.contains(p) && c.isHostForeground() {
+				if c.ownDriveActive(time.Now()) {
+					continue
+				}
 				c.viewChanged = true
+				c.userWheelNotOwn = true
 			}
 		}
 	}

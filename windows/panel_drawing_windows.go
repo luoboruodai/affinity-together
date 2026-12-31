@@ -74,21 +74,48 @@ func (p *panel) reactionTargetPending(target int) (active bool, spinner bool) {
 			delete(reactionSentAt, req)
 		}
 	}
+	earliest := time.Time{}
 	for req, pkt := range p.reactions {
 		if num(pkt, "target") != target {
 			continue
 		}
 		active = true
-		since, ok := reactionSentAt[req]
-		if !ok {
-			since = now.Add(-time.Second)
-			reactionSentAt[req] = since
-		}
-		if macPendingGlyphVisible(true, since, now) {
-			spinner = true
+		if since, ok := reactionSentAt[req]; ok && (earliest.IsZero() || since.Before(earliest)) {
+			earliest = since
 		}
 	}
+	if p.reactionFlags == nil {
+		p.reactionFlags = map[int]*delayedFlag{}
+	}
+	f := p.reactionFlags[target]
+	if f == nil {
+		f = &delayedFlag{}
+		p.reactionFlags[target] = f
+	}
+	// First-seen pending with no known send time starts its 300ms clock at `now`
+	// (never back-dated), and stays visible at least 500ms once shown.
+	spinner, evict := reactionSpinnerState(f, active, earliest, now)
+	if evict {
+		delete(p.reactionFlags, target)
+	}
 	return active, spinner
+}
+
+// reactionFlagsAnimating reports whether any per-target pending glyph still
+// needs timer repaints (waiting out its delay or its 500ms minimum dwell).
+func (p *panel) reactionFlagsAnimating(now time.Time) bool {
+	if len(p.reactionFlags) == 0 {
+		return false
+	}
+	if len(p.reactions) > 0 {
+		return true
+	}
+	for _, f := range p.reactionFlags {
+		if f != nil && f.visible && now.Sub(f.shownAt) < vfReactionSpinnerMinDwell {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *panel) reactionTargetFailed(target int) bool {

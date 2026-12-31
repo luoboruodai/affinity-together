@@ -34,6 +34,35 @@ func (f *delayedFlag) update(active bool, now time.Time) bool {
 	return f.visible
 }
 
+// seedDelayedFlag anchors a delayedFlag to an actually observed start time
+// (e.g. when a reaction request was sent). If the flag was already active the
+// earliest observed start wins; future/implausible timestamps are ignored so
+// first-seen pending never back-dates to an immediate spinner.
+func seedDelayedFlag(f *delayedFlag, startedAt, now time.Time) {
+	if f == nil || startedAt.IsZero() || startedAt.After(now) || now.Sub(startedAt) > 2*time.Second {
+		return
+	}
+	if !f.active || f.startedAt.IsZero() || startedAt.Before(f.startedAt) {
+		f.startedAt = startedAt
+		f.active = true
+	}
+}
+
+// reactionSpinnerState advances a per-target delayedFlag (300ms delay, 500ms
+// minimum dwell, same model as send/resume). earliestSent, when known, seeds
+// the first observation instead of back-dating.
+func reactionSpinnerState(f *delayedFlag, pending bool, earliestSent time.Time, now time.Time) (visible bool, evict bool) {
+	if f == nil {
+		return false, !pending
+	}
+	if pending && !f.active && !earliestSent.IsZero() {
+		seedDelayedFlag(f, earliestSent, now)
+	}
+	visible = f.update(pending, now)
+	evict = !pending && !f.active && !visible
+	return visible, evict
+}
+
 func easeOutCubic(t float64) float64 {
 	t = math.Max(0, math.Min(1, t))
 	u := 1 - t

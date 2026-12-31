@@ -122,6 +122,16 @@ type panel struct {
 	lastActivityText                                                              string
 	statusLayoutSig, statusDrawSig, lastEmptyKey                                  string
 	emptySince                                                                    time.Time
+	reactionFlags                                                                 map[int]*delayedFlag
+	vf                                                                            *vfController
+	vfSpread                                                                      int
+	vfBounds                                                                      vfRect
+	vfHasBounds                                                                   bool
+	vfLastStatus                                                                  string
+	vfLastInject                                                                  time.Time
+	vfDirty                                                                       bool
+	trayAdded, trayHideNoted, ending, systemEnding                                bool
+	trayIcon                                                                      uintptr
 }
 
 var roomTitleFont uintptr
@@ -568,6 +578,9 @@ func (p *panel) action(id int) {
 			p.reactions[str(m, "requestId")] = m
 			delete(p.failedReactions, str(m, "requestId"))
 			p.reactionFail = p.firstReactionFailure()
+			if req := str(m, "requestId"); req != "" {
+				reactionSentAt[req] = time.Now()
+			}
 			p.bridge.send(m)
 			p.issue = ""
 		} else if (p.paused != "" || p.issue != "") && !p.recovering {
@@ -618,11 +631,44 @@ func (p *panel) memberMenu() {
 		if activity := str(person, "action"); activity != "" {
 			text += "　" + activity
 		}
-		ui32.NewProc("AppendMenuW").Call(menu, 0, uintptr(i+1), addr(ptr(strings.ReplaceAll(text, "&", "&&"))))
+		// 0x8 = MF_CHECKED (mark the member we currently follow).
+		flags := uintptr(0)
+		if p.vf != nil {
+			if fid, ok := p.vf.following(); ok && fid == str(person, "id") {
+				flags = 0x8
+			}
+		}
+		ui32.NewProc("AppendMenuW").Call(menu, flags, uintptr(i+1), addr(ptr(strings.ReplaceAll(text, "&", "&&"))))
+	}
+	if p.vf != nil {
+		if _, ok := p.vf.following(); ok {
+			ui32.NewProc("AppendMenuW").Call(menu, 0x800, 0, 0)
+			ui32.NewProc("AppendMenuW").Call(menu, 0, vfMemberStopFollowID, addr(ptr("退出视角跟随")))
+		}
 	}
 	var button uiRect
 	ui32.NewProc("GetWindowRect").Call(p.controls[membersID], addr(&button))
-	ui32.NewProc("TrackPopupMenu").Call(menu, 0x120, signed(button.L), signed(button.B+dpi(8)), 0, p.h, 0)
+	action, _, _ := ui32.NewProc("TrackPopupMenu").Call(menu, 0x120, signed(button.L), signed(button.B+dpi(8)), 0, p.h, 0)
+	if !p.joined || action == 0 {
+		return
+	}
+	if int(action) == vfMemberStopFollowID {
+		p.vfDispatch(vfMenuItem{Kind: "stop-follow"})
+		return
+	}
+	if idx := int(action) - 1; idx >= 0 && idx < len(p.peers) {
+		member := str(p.peers[idx], "id")
+		if member == "" || member == p.me {
+			return
+		}
+		if p.vf != nil {
+			if fid, ok := p.vf.following(); ok && fid == member {
+				p.vfDispatch(vfMenuItem{Kind: "stop-follow"})
+				return
+			}
+		}
+		p.vfDispatch(vfMenuItem{Kind: "follow-member", Member: member})
+	}
 }
 
 func (p *panel) layoutPresence() {
@@ -726,6 +772,13 @@ func (p *panel) update(m map[string]any) {
 		p.errors = map[string]string{}
 		p.alternatives = parseAlternatives(m["alternatives"])
 		p.inbox = replyInbox{}
+		if p.vf != nil {
+			p.vf.reset()
+		}
+		p.vfHasBounds = false
+		p.vfSessionFromJoined(m)
+		p.reactionFlags = map[int]*delayedFlag{}
+		reactionSentAt = map[string]time.Time{}
 		p.seen = map[int]int{}
 		p.transferTotal = 0
 		p.transferLoaded = 0
@@ -734,8 +787,22 @@ func (p *panel) update(m map[string]any) {
 		p.switchDraft()
 		p.cvs.update(m)
 		p.render(true)
+	case "view":
+		if p.joined {
+			from := str(m, "from")
+			view, _ := m["view"].(map[string]any)
+			p.vfEnsure().ReceiveRemoteView(from, view)
+		}
 	case "state":
 		p.stateLoaded = true
+		if v, ok := vfNumber(m["spread"]); ok {
+			p.vfSpread = int(v)
+			if r, okB := vfSpreadRect(m["bounds"]); okB {
+				p.vfBounds, p.vfHasBounds = r, true
+			}
+			p.vfEnsure().setSession(p.vfSpread, p.vfBounds, p.vfHasBounds)
+		}
+		p.vfEnsure().HandleState(m)
 		p.peers = objs(m["peers"])
 		rawEntries, hasEntries := m["entries"]
 		p.feed = objs(m["feed"])
@@ -861,6 +928,12 @@ func (p *panel) update(m map[string]any) {
 		p.transferLoaded = 0
 		p.transferETA = 0
 	case "left", "stopped":
+		if p.vf != nil {
+			p.vf.reset()
+		}
+		p.vfHasBounds = false
+		p.reactionFlags = nil
+		reactionSentAt = map[string]time.Time{}
 		p.spectator = false
 		p.initialAlignment = false
 		p.baselinePending = false
@@ -918,90 +991,9 @@ func (p *panel) update(m map[string]any) {
 	}
 	p.refresh()
 }
-func (p *panel) waitText() string {
-	age := time.Since(p.wait)
-	if !p.joined {
-		if p.issue != "" {
-			return p.issue
-		}
-		if p.busy && p.transferTotal > 0 && age >= 300*time.Millisecond {
-			s := map[string]string{"sharingDocument": "正在上传房间文档", "downloadingDocument": "正在下载房主文档"}[p.stage]
-			if s == "" {
-				s = "正在传输协作文档"
-			}
-			pct := int(math.Round(100 * float64(p.transferLoaded) / float64(max(1, p.transferTotal))))
-			eta := "正在估算…"
-			if p.transferETA > 0 {
-				eta = fmt.Sprintf("约 %d 秒", p.transferETA)
-			}
-			return fmt.Sprintf("%s %d%% (%s/%s · %s)", s, pct, formatBytes(p.transferLoaded), formatBytes(p.transferTotal), eta)
-		}
-		if p.busy && age >= time.Second {
-			s := map[string]string{"readingDocument": "正在读取 Affinity 文档", "creatingRoom": "正在创建房间", "joiningRoom": "正在核对文档并加入房间", "resolvingInvite": "正在查找房间", "sharingDocument": "正在准备共享文档", "downloadingDocument": "正在下载房主文档", "openingDocument": "正在打开协作文档"}[p.stage]
-			if s == "" {
-				s = "正在连接房间"
-			}
-			if age >= 10*time.Second {
-				s += "，耗时较长，仍可取消"
-			}
-			return s
-		}
-		if !p.ready && age >= 300*time.Millisecond {
-			return "正在启动本地协作服务"
-		}
-		return ""
-	}
-	if p.leaving && waitProfile == "full" {
-		if p.owner {
-			return "正在结束房间"
-		}
-		return "正在离开房间"
-	}
-	if s := p.errors[p.key()]; s != "" {
-		return s
-	}
-	if p.reactionFail != nil {
-		return str(p.reactionFail, "text") + " 回应未送达，请重试"
-	}
-	if p.issue != "" {
-		return p.issue
-	}
-	if p.recovering {
-		return "正在检查文档与房间连接"
-	}
-	if p.status != "" {
-		return p.status
-	}
-	if p.closed {
-		return "房间已结束，请重新加入"
-	}
-	if p.notice != "已复制房间令牌" && time.Now().Before(p.noticeUntil) {
-		return p.notice
-	}
-	if p.spectator {
-		return spectatorStatusText(true)
-	}
-	if vw := versionMismatchWarning(p.localAffinityVersion(), p.peers, p.me); vw != "" {
-		return vw
-	}
-	if waitProfile == "full" && p.stage != "" {
-		return p.stage
-	}
-	if p.tab == "comments" && p.thread == 0 {
-		if p.point != nil {
-			return "画布位置"
-		}
-		if len(p.selected) > 0 {
-			return fmt.Sprint(p.selected[0])
-		}
-		return "选择图层或标记画布"
-	}
-	return ""
-}
 func (p *panel) refresh() {
 	if p.initialAlignment && p.joined && !p.spectator && p.cvs != nil && p.cvs.available && p.cvs.findHost() != 0 {
-		p.initialAlignment = false
-		p.cvs.calibrate()
+		p.initialAlign()
 	}
 	st := p.currentStatusBar()
 	if winText := statusWindowText(st, p.inviteIssue); winText != p.lastStatus {
@@ -1680,7 +1672,7 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			return 0
 		}
 		if id == listID || id == historyListID {
-			if code == 2 {
+			if code == 2 && vfShouldDispatchListDblClick(id == listID, id == historyListID) {
 				ui.action(id)
 			}
 			return 0
@@ -1714,6 +1706,11 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			if st := ui.currentStatusBar(); st.Kind == "progress" && st.Indeterminate {
 				invalidate(ui.controls[statusID])
 			}
+		}
+		now := time.Now()
+		ui.vfTick(now)
+		if ui.reactionFlagsAnimating(now) {
+			invalidate(ui.controls[listID])
 		}
 		if len(ui.display) == 0 && ui.joined && time.Since(ui.emptySince) < 350*time.Millisecond {
 			invalidate(ui.controls[listID])
@@ -1854,13 +1851,16 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		}
 		gdi.NewProc("SetTextColor").Call(w, uintptr(textColor))
 		return brush(color)
-	case 0x10:
-		if ui.joined && !ui.confirmExit() {
-			return 0
-		}
-		ui32.NewProc("DestroyWindow").Call(h)
-		return 0
+	case 0x10: // WM_CLOSE
+		return ui.handleCloseRequest()
+	case 0x11: // WM_QUERYENDSESSION
+		return ui.handleQueryEndSession(l)
+	case 0x16: // WM_ENDSESSION
+		return ui.handleEndSession(w)
+	case wmAppTray:
+		return ui.handleTrayCallback(l)
 	case 2:
+		ui.removeTray()
 		ui32.NewProc("KillTimer").Call(h, 1)
 		if ui.cvs != nil {
 			ui.cvs.close()
