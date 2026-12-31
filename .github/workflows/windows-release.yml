@@ -84,15 +84,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $name = 'Affinity-Together-0.3.1-Windows-x64-Setup.exe'
-          gh release download v0.3.1 -p $name -D $env:RUNNER_TEMP
+          $current = 'v' + (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $releases = gh api "repos/$($env:GITHUB_REPOSITORY)/releases?per_page=30" | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Could not list releases' }
+          $prev = $releases | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -ne $current } | Sort-Object published_at -Descending | Select-Object -First 1
+          if (-not $prev) { throw "No earlier published release before $current to migrate from" }
+          $prevVersion = $prev.tag_name.TrimStart('v')
+          $name = "Affinity-Together-$prevVersion-Windows-x64-Setup.exe"
+          $asset = $prev.assets | Where-Object name -eq $name | Select-Object -First 1
+          if (-not $asset) { throw "Previous release $($prev.tag_name) has no $name" }
+          gh release download $prev.tag_name -p $name -D $env:RUNNER_TEMP
           if ($LASTEXITCODE) { throw 'Could not retrieve previous release' }
           $old = Join-Path $env:RUNNER_TEMP $name
-          if ((Get-FileHash $old).Hash -ne '33AE87DD9E1334EAA35E6269E91BF146B4C6E9A4C667E69942783919D552EDCF') { throw 'Previous installer checksum mismatch' }
+          $sha = (Get-FileHash $old -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($asset.digest -ne "sha256:$sha") { throw 'Previous installer checksum mismatch' }
           $prior = Start-Process $old -ArgumentList '/VERYSILENT','/NORESTART' -Wait -PassThru
           if ($prior.ExitCode) { throw 'Previous installer failed' }
           $installed = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'Affinity Together'
-          if ($installed.DisplayVersion -ne '0.3.1') { throw 'Missing old installation' }
+          if ($installed.DisplayVersion -ne $prevVersion) { throw 'Missing old installation' }
       - name: Exchange documents and edits with an installed Mac
         if: inputs.cross_system
         env:
@@ -113,7 +122,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Affinity-Together-0.1.0-Windows-x64
+          name: Affinity-Together-Windows-x64
           if-no-files-found: error
           retention-days: 14
           path: |
