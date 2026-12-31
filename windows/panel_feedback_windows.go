@@ -187,6 +187,8 @@ func (p *panel) roomMenu() {
 	vfItems := p.vfRoomMenuItems()
 	ui32.NewProc("AppendMenuW").Call(menu, 0x800, 0, 0)
 	vfShown := map[int]vfMenuItem{}
+	// Dynamic non-overlapping command segment above all alternative-token IDs (K3.1 P2-4).
+	vfStart := vfMenuBaseAbove(vfRoomMenuBase, altMenuBase, len(keys))
 	for idx, it := range vfItems {
 		switch it.Kind {
 		case "manual-align":
@@ -199,7 +201,7 @@ func (p *panel) roomMenu() {
 			ui32.NewProc("AppendMenuW").Call(menu, flags, 0, addr(ptr(strings.ReplaceAll(it.Label, "&", "&&"))))
 			continue
 		}
-		cmdID := vfRoomMenuBase + idx
+		cmdID := vfStart + idx
 		flags := uintptr(0)
 		if !it.Enabled {
 			flags |= 0x1
@@ -458,6 +460,7 @@ func (p *panel) statusBarInput() statusInput {
 		PostError: postErr, Notice: p.notice, OnlineCount: len(p.peers),
 		TransferLoaded: p.transferLoaded, TransferTotal: p.transferTotal, TransferETA: p.transferETA,
 		FollowName: p.vfFollowingName(), FollowStatus: p.vfStatusText(),
+		LocalShareActive: p.vf != nil && p.vf.ShareActive(),
 	}
 }
 

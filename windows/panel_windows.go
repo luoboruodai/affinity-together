@@ -128,7 +128,6 @@ type panel struct {
 	vfBounds                                                                      vfRect
 	vfHasBounds                                                                   bool
 	vfLastStatus                                                                  string
-	vfLastInject                                                                  time.Time
 	vfDirty                                                                       bool
 	trayAdded, trayHideNoted, ending, systemEnding                                bool
 	trayIcon                                                                      uintptr
@@ -529,7 +528,12 @@ func (p *panel) action(id int) {
 		}
 	case alignID, statusAlignID:
 		if p.cvs != nil && !p.closed && !p.spectator && !p.leaving {
-			p.cvs.calibrate()
+			// Stop follow & share before manual two-point calibration (K3.1 P2-7).
+			if p.joined {
+				p.vfDispatch(vfMenuItem{Kind: "manual-align"})
+			} else {
+				p.cvs.calibrate()
+			}
 		}
 	case commentsID, chatID, activityID, backID:
 		p.saveViewport()
@@ -623,7 +627,14 @@ func (p *panel) memberMenu() {
 		ui32.NewProc("AppendMenuW").Call(menu, 0x1, 0, addr(ptr(strings.ReplaceAll(vw, "&", "&&")))) // MF_GRAYED header
 		ui32.NewProc("AppendMenuW").Call(menu, 0x800, 0, 0)                                          // MF_SEPARATOR
 	}
+	// Snapshot (commandID -> memberID) at menu-open time: presence updates arriving
+	// while the menu is open must never shift the clicked member (K3.1 P2-3).
+	cmdIDs := map[int]string{}
 	for i, person := range p.peers {
+		id := str(person, "id")
+		if id == "" || id == p.me {
+			continue
+		}
 		text := str(person, "name")
 		if ver := peerAffinityVersionText(person["affinityVersion"]); ver != "" {
 			text += " · v" + ver
@@ -633,12 +644,17 @@ func (p *panel) memberMenu() {
 		}
 		// 0x8 = MF_CHECKED (mark the member we currently follow).
 		flags := uintptr(0)
-		if p.vf != nil {
-			if fid, ok := p.vf.following(); ok && fid == str(person, "id") {
-				flags = 0x8
+		if yes(person, "spectator") {
+			text += "（围观）"
+			flags |= 0x1 // MF_GRAYED
+		} else if p.vf != nil {
+			if fid, ok := p.vf.following(); ok && fid == id {
+				flags |= 0x8
 			}
 		}
-		ui32.NewProc("AppendMenuW").Call(menu, flags, uintptr(i+1), addr(ptr(strings.ReplaceAll(text, "&", "&&"))))
+		cmdID := i + 1
+		cmdIDs[cmdID] = id
+		ui32.NewProc("AppendMenuW").Call(menu, flags, uintptr(cmdID), addr(ptr(strings.ReplaceAll(text, "&", "&&"))))
 	}
 	if p.vf != nil {
 		if _, ok := p.vf.following(); ok {
@@ -656,11 +672,7 @@ func (p *panel) memberMenu() {
 		p.vfDispatch(vfMenuItem{Kind: "stop-follow"})
 		return
 	}
-	if idx := int(action) - 1; idx >= 0 && idx < len(p.peers) {
-		member := str(p.peers[idx], "id")
-		if member == "" || member == p.me {
-			return
-		}
+	if member, ok := cmdIDs[int(action)]; ok {
 		if p.vf != nil {
 			if fid, ok := p.vf.following(); ok && fid == member {
 				p.vfDispatch(vfMenuItem{Kind: "stop-follow"})
@@ -1709,7 +1721,7 @@ func panelProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		}
 		now := time.Now()
 		ui.vfTick(now)
-		if ui.reactionFlagsAnimating(now) {
+		if animating, changed := ui.advanceReactions(now); animating || changed {
 			invalidate(ui.controls[listID])
 		}
 		if len(ui.display) == 0 && ui.joined && time.Since(ui.emptySince) < 350*time.Millisecond {
@@ -1999,7 +2011,7 @@ func main() {
 		ui32.NewProc("TranslateMessage").Call(addr(&m))
 		ui32.NewProc("DispatchMessageW").Call(addr(&m))
 	}
-	ui.bridge.stop()
+	ui.bridge.stopWithGrace(ui.bridgeGraceForQuit())
 }
 
 // applyHotboxIsolation sets TOGETHER_COPY_FOLDER only when Together.exe sits next to

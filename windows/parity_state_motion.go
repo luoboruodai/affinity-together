@@ -63,6 +63,44 @@ func reactionSpinnerState(f *delayedFlag, pending bool, earliestSent time.Time, 
 	return visible, evict
 }
 
+// advanceReactionSpinners advances/evicts every per-target flag centrally (e.g.
+// on the UI timer) regardless of row visibility (K3.1 P2-6). pendingSent maps
+// active targets to their earliest known send time (zero if unknown).
+// Returns whether animation continues (any pending request or visible glyph
+// still inside its minimum dwell) and whether any target's spinner visibility changed.
+func advanceReactionSpinners(flags map[int]*delayedFlag, pendingSent map[int]time.Time, hasPending bool, now time.Time) (animating, changed bool) {
+	animating = hasPending
+	for target, earliest := range pendingSent {
+		f := flags[target]
+		if f == nil {
+			f = &delayedFlag{}
+			flags[target] = f
+		}
+		before := f.visible
+		vis, _ := reactionSpinnerState(f, true, earliest, now)
+		changed = changed || vis != before
+	}
+	for target, f := range flags {
+		if _, pending := pendingSent[target]; pending {
+			continue
+		}
+		if f == nil {
+			delete(flags, target)
+			continue
+		}
+		before := f.visible
+		vis, evict := reactionSpinnerState(f, false, time.Time{}, now)
+		changed = changed || vis != before
+		if evict {
+			delete(flags, target)
+		}
+		if vis {
+			animating = true
+		}
+	}
+	return animating, changed
+}
+
 func easeOutCubic(t float64) float64 {
 	t = math.Max(0, math.Min(1, t))
 	u := 1 - t

@@ -13,6 +13,7 @@ package main
 
 import (
 	"math"
+	"os"
 	"sort"
 	"syscall"
 	"time"
@@ -26,6 +27,8 @@ var (
 	vfSetFore     = canUser.NewProc("SetForegroundWindow")
 	vfIsWindow    = canUser.NewProc("IsWindow")
 	vfTimeout     = canUser.NewProc("SendMessageTimeoutW")
+	vfSetRgn      = canUser.NewProc("SetWindowRgn")
+	vfCreateRgn   = canGDI.NewProc("CreateRectRgn")
 )
 
 const (
@@ -39,9 +42,12 @@ const (
 	vfWheelNotch     = 120
 	vfSmtoBlockAbort = 0x0003
 	vfTitleTimeoutMs = 250
-	vfOwnDriveWindow = 180 * time.Millisecond
 	vfExplicitWait   = 450 * time.Millisecond
 )
+
+// vfOwnInputTagForProcess is stamped into every injected INPUT.dwExtraInfo so the
+// low-level mouse hook identifies our own events by identity (never a timing window).
+var vfOwnInputTagForProcess = vfOwnInputTag(uint32(os.Getpid()))
 
 type vfKeyInput struct {
 	vk, scan    uint16
@@ -95,17 +101,17 @@ func vfWindowUsable(h uintptr) bool {
 	return vis != 0 && iconic == 0
 }
 
-// vfReadTitle reads a window title with a timeout so a hung host cannot stall the UI thread.
-func vfReadTitle(h uintptr) string {
+// vfReadTitle reads a window title with a timeout so a hung host cannot stall the UI
+// thread. WM_GETTEXT wParam is the buffer capacity in UTF-16 code units (including NUL).
+// On timeout/failure we report ok=false instead of falling back to an unbounded call.
+func vfReadTitle(h uintptr) (string, bool) {
 	buf := make([]uint16, 512)
 	var res uintptr
-	vfTimeout.Call(h, 0x0D, 0, uintptr(unsafe.Pointer(&buf[0])), vfSmtoBlockAbort, vfTitleTimeoutMs, uintptr(unsafe.Pointer(&res)))
-	if res != 0 {
-		if t := syscall.UTF16ToString(buf); t != "" {
-			return t
-		}
+	ok, _, _ := vfTimeout.Call(h, 0x0D, uintptr(len(buf)), uintptr(unsafe.Pointer(&buf[0])), vfSmtoBlockAbort, vfTitleTimeoutMs, uintptr(unsafe.Pointer(&res)))
+	if ok == 0 {
+		return "", false
 	}
-	return getText(h)
+	return syscall.UTF16ToString(buf), true
 }
 
 func vfScreenClientRect(h uintptr) (vfRect, bool) {
@@ -170,7 +176,7 @@ func vfKey(vk uint16, up bool) vfInputKey {
 	if up {
 		flags = vfKeyUp
 	}
-	return vfInputKey{kind: vfInputKeyboard, k: vfKeyInput{vk: vk, flags: flags}}
+	return vfInputKey{kind: vfInputKeyboard, k: vfKeyInput{vk: vk, flags: flags, dwExtraInfo: vfOwnInputTagForProcess}}
 }
 
 func vfSendMouseBatch(m []vfInputMouse) bool {
@@ -182,7 +188,7 @@ func vfSendMouseBatch(m []vfInputMouse) bool {
 }
 
 func vfWheelEvent(delta int32) vfInputMouse {
-	return vfInputMouse{kind: vfInputKindMouse, m: vfMouseInput{mouseData: uint32(delta), flags: vfMouseWheel}}
+	return vfInputMouse{kind: vfInputKindMouse, m: vfMouseInput{mouseData: uint32(delta), flags: vfMouseWheel, dwExtraInfo: vfOwnInputTagForProcess}}
 }
 
 // vfSendWheel posts one wheel batch; with shift held it requests horizontal pan in creative hosts.
@@ -278,15 +284,20 @@ func (p *panel) vfRuntimeFor() vfRuntime {
 		if !ok {
 			return vfContext{}, false
 		}
-		title := vfReadTitle(h)
-		zoom, hasZoom := vfParseZoomPercent(title)
+		title, titleOK := vfReadTitle(h)
+		zoom, hasZoom := float64(0), false
+		token := ""
+		if titleOK {
+			zoom, hasZoom = vfParseZoomPercent(title)
+			token = vfDocumentToken(title)
+		}
 		return vfContext{
 			PID:              pid,
 			Window:           vfWindowRect(h),
 			Canvas:           canvasRect,
 			Zoom:             zoom,
 			HasZoom:          hasZoom,
-			DocumentToken:    vfDocumentToken(title),
+			DocumentToken:    token,
 			CanvasIsEstimate: true,
 		}, true
 	}
@@ -307,68 +318,57 @@ func (p *panel) vfRuntimeFor() vfRuntime {
 		if front, _, _ := canForeground.Call(); front != h {
 			return vfFitFailed
 		}
-		if p.cvs != nil {
-			p.cvs.markOwnDrive()
-		}
-		p.vfLastInject = time.Now()
 		return vfFitShortcut
 	}
-	rt.PostZoomNotches = func(notches int, ctx vfContext) {
+	// PostZoomNotches injects Ctrl+wheel bounded by the model's vfMaxZoomNotchesPerTick
+	// and returns the notch count actually submitted (0 on failure).
+	rt.PostZoomNotches = func(notches int, ctx vfContext) int {
 		h := p.vfFindHostForPID(ctx.PID)
 		if notches == 0 || !vfReadyDrive(h) {
-			return
+			return 0
 		}
 		restore, ok := vfParkCursorAtCenter(ctx.Canvas)
 		if !ok {
-			return
+			return 0
 		}
 		defer restore()
+		if notches > vfMaxZoomNotchesPerTick {
+			notches = vfMaxZoomNotchesPerTick
+		} else if notches < -vfMaxZoomNotchesPerTick {
+			notches = -vfMaxZoomNotchesPerTick
+		}
 		// Positive wheel delta + Ctrl = zoom in (standard); model guard verifies against live title zoom.
-		delta := int32(notches) * vfWheelNotch
-		limit := int32(vfWheelNotch * 2)
-		if delta > limit {
-			delta = limit
-		} else if delta < -limit {
-			delta = -limit
+		delta := vfClampWheelDelta(int32(notches)*vfWheelNotch, int32(vfMaxZoomNotchesPerTick)*vfWheelNotch)
+		applied := int(delta / vfWheelNotch)
+		if !vfSendWheel(delta, vfVkControl) {
+			return 0
 		}
-		if vfSendWheel(delta, vfVkControl) {
-			p.cvs.markOwnDrive()
-			p.vfLastInject = time.Now()
-		}
+		return applied
 	}
-	rt.PostPanPixels = func(pan vfPoint, ctx vfContext) {
+	// PostPanPixels injects wheel (vertical) and Shift+wheel (horizontal) per axis and
+	// returns the pan actually submitted per axis (model convention; 0 for an axis that
+	// was not sent or failed to send).
+	rt.PostPanPixels = func(pan vfPoint, ctx vfContext) (float64, float64) {
 		h := p.vfFindHostForPID(ctx.PID)
 		if pan == (vfPoint{}) || !vfReadyDrive(h) {
-			return
+			return 0, 0
 		}
 		restore, ok := vfParkCursorAtCenter(ctx.Canvas)
 		if !ok {
-			return
+			return 0, 0
 		}
 		defer restore()
 		vertical, horizontal := vfWheelDelta(pan)
-		limit := int32(vfWheelNotch * 4)
-		clamp := func(v int32) int32 {
-			if v > limit {
-				return limit
-			}
-			if v < -limit {
-				return -limit
-			}
-			return v
-		}
-		vertical, horizontal = clamp(vertical), clamp(horizontal)
-		injected := false
+		vertical = vfClampWheelDelta(vertical, vfMaxWheelDeltaPerAxis)
+		horizontal = vfClampWheelDelta(horizontal, vfMaxWheelDeltaPerAxis)
+		var appliedY, appliedX float64
 		if vertical != 0 && vfSendWheel(vertical, 0) {
-			injected = true
+			appliedY = -float64(vertical)
 		}
 		if horizontal != 0 && vfSendWheel(horizontal, vfVkShift) {
-			injected = true
+			appliedX = -float64(horizontal)
 		}
-		if injected {
-			p.cvs.markOwnDrive()
-			p.vfLastInject = time.Now()
-		}
+		return appliedX, appliedY
 	}
 	rt.UserInteracting = func() bool {
 		if vfAnyMouseButtonHeld() {
@@ -411,6 +411,7 @@ func (p *panel) vfEnsure() *vfController {
 			p.vf.setSession(p.vfSpread, p.vfBounds, true)
 		}
 	}
+	p.vf.setMe(p.me)
 	return p.vf
 }
 
@@ -450,11 +451,53 @@ func (c *canvas) attachScreenRect(r vfRect) bool {
 			return false
 		}
 	}
-	canFrame(c.ink, rect)
+	if !vfFrameInkClipped(c.ink, rect, host) {
+		c.aligned = false
+		return false
+	}
 	c.aligned = true
 	c.dirty = true
 	canMonitor(c)
 	c.hint = "已自动识别对齐"
+	return true
+}
+
+// vfFrameInkClipped positions the ink overlay (keeping its logical rect so paintInk
+// mapping stays unchanged) and clips it with SetWindowRgn to the host client area
+// (the color-key layered window honours window regions). Returns false when
+// positioning failed or nothing visible remains (the window is hidden then).
+func vfFrameInkClipped(ink uintptr, rect canRect, host uintptr) bool {
+	if ink == 0 || !rect.valid() {
+		return false
+	}
+	posOK, _, _ := canSetPos.Call(ink, ^uintptr(0), canI(rect.L), canI(rect.T), canI(rect.width()), canI(rect.height()), 0x10|0x40)
+	if posOK == 0 {
+		canHide(ink)
+		return false
+	}
+	// Detach any earlier region; region ownership transfers to the window on SetWindowRgn.
+	vfSetRgn.Call(ink, 0, 1)
+	hostClient, clientOK := vfScreenClientRect(host)
+	if !clientOK {
+		canHide(ink)
+		return false
+	}
+	c := vfRect{X: float64(rect.L), Y: float64(rect.T), W: float64(rect.width()), H: float64(rect.height())}
+	clip, clipped := vfClipRect(c, hostClient)
+	if !clipped {
+		canHide(ink)
+		return false
+	}
+	if clip != c {
+		l, t, r, b := vfProjectVisibleRegion(c, clip)
+		if rgn, _, _ := vfCreateRgn.Call(canI(l), canI(t), canI(r), canI(b)); rgn != 0 {
+			// SetWindowRgn takes ownership of rgn on success; delete it only on failure.
+			if applied, _, _ := vfSetRgn.Call(ink, rgn, 1); applied == 0 {
+				canDelete.Call(rgn)
+			}
+		}
+	}
+	canShow.Call(ink, 8) // SW_SHOWNA
 	return true
 }
 
@@ -479,22 +522,10 @@ func (c *canvas) syncViewport(m *vfMapping, bounds vfRect) {
 	if rect.valid() && rect != c.rect {
 		c.rect = rect
 		if c.ink != 0 {
-			canFrame(c.ink, rect)
+			vfFrameInkClipped(c.ink, rect, c.host)
 		}
 		c.dirty = true
 	}
-}
-
-func (c *canvas) markOwnDrive() {
-	if c == nil {
-		return
-	}
-	c.ownDriveUntil = time.Now().Add(vfOwnDriveWindow)
-	c.viewChanged = false
-}
-
-func (c *canvas) ownDriveActive(now time.Time) bool {
-	return c != nil && !c.ownDriveUntil.IsZero() && now.Before(c.ownDriveUntil)
 }
 
 // vfDispatch runs a menu item produced by vfBuildMenu.
@@ -590,6 +621,7 @@ func (p *panel) vfSessionFromJoined(m map[string]any) {
 		p.vfBounds, p.vfHasBounds = r, true
 	}
 	ctl := p.vfEnsure()
+	ctl.setMe(p.me)
 	ctl.setSession(p.vfSpread, p.vfBounds, p.vfHasBounds)
 }
 

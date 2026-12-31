@@ -181,7 +181,26 @@ func (b *coreBridge) send(m map[string]any) {
 	case b.commands <- m:
 	}
 }
-func (b *coreBridge) stop() {
+
+// sendBestEffort queues a command only if there is room right now (never blocks).
+func (b *coreBridge) sendBestEffort(m map[string]any) bool {
+	if b.commands == nil || b.stopCh == nil || !parityAuditCanSend(b.done, b.stopCh) {
+		return false
+	}
+	select {
+	case <-b.done:
+		return false
+	case <-b.stopCh:
+		return false
+	case b.commands <- m:
+		return true
+	default:
+		return false
+	}
+}
+func (b *coreBridge) stop() { b.stopWithGrace(1500 * time.Millisecond) }
+
+func (b *coreBridge) stopWithGrace(grace time.Duration) {
 	if b.commands == nil || b.stopCh == nil || b.cmd == nil || b.cmd.Process == nil || b.stopped {
 		return
 	}
@@ -194,9 +213,12 @@ func (b *coreBridge) stop() {
 	}
 	// EOF on stdin triggers core readline close -> graceful session.close.
 	_ = b.input.Close()
+	if grace <= 0 {
+		grace = time.Millisecond
+	}
 	select {
 	case <-b.done:
-	case <-time.After(7 * time.Second):
+	case <-time.After(grace):
 		_ = b.cmd.Process.Kill()
 		<-b.done
 	}

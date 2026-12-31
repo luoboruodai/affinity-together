@@ -240,8 +240,7 @@ type canvas struct {
 	qaNow        time.Time
 	reduceMotion bool
 	previewBodyH int32
-	// View-follow bookkeeping: own synthetic wheel drives must not look like user zooms.
-	ownDriveUntil   time.Time
+	// View-follow bookkeeping: real (non-injected) wheel over canvas sets this (checked via dwExtraInfo tag).
 	userWheelNotOwn bool
 }
 
@@ -1374,21 +1373,32 @@ func (c *canvas) updateTagTooltip(p canPoint) {
 	canInvalidate.Call(c.tipWindow, 0, 0)
 }
 
+// canMSLL matches Win32 MSLLHOOKSTRUCT on amd64 (Go pads dwExtraInfo to 8B alignment).
+type canMSLL struct {
+	pt        canPoint
+	mouseData uint32
+	flags     uint32
+	time      uint32
+	extraInfo uintptr
+}
+
 var canSetHook = canUser.NewProc("SetWindowsHookExW")
 var canUnhook = canUser.NewProc("UnhookWindowsHookEx")
 var canNextHook = canUser.NewProc("CallNextHookEx")
 var canHookTargets = map[*canvas]bool{}
 var canMouseHook uintptr
 var canMouseCallback = syscall.NewCallback(func(code int32, message uintptr, data uintptr) uintptr {
-	if code >= 0 && (message == 0x20A || message == 0x20E || message == 0x207) {
-		p := *(*canPoint)(unsafe.Pointer(data))
-		for c := range canHookTargets {
-			if c.aligned && c.rect.contains(p) && c.isHostForeground() {
-				if c.ownDriveActive(time.Now()) {
-					continue
+	if code >= 0 && data != 0 && (message == 0x20A || message == 0x20E || message == 0x207) {
+		ev := (*canMSLL)(unsafe.Pointer(data))
+		// Exclude our own injected wheel events by identity (dwExtraInfo tag), not by
+		// a time window that could swallow a real user wheel right after injection.
+		if ev.extraInfo == 0 || ev.extraInfo != vfOwnInputTagForProcess {
+			p := ev.pt
+			for c := range canHookTargets {
+				if c.aligned && c.rect.contains(p) && c.isHostForeground() {
+					c.viewChanged = true
+					c.userWheelNotOwn = true
 				}
-				c.viewChanged = true
-				c.userWheelNotOwn = true
 			}
 		}
 	}

@@ -95,8 +95,8 @@ func TestVFPeerFallbackAndRetract(t *testing.T) {
 	if !tgt.FromSelect || tgt.Spread != 3 || tgt.Zoom != 80 || tgt.CX != 250 || tgt.CY != 450 {
 		t.Fatalf("fallback %+v", tgt)
 	}
-	if _, has, ret := vfPeerTargetFromState(map[string]any{}, bounds, 0, 80); has || ret {
-		t.Fatal("empty peer without view")
+	if _, has, ret := vfPeerTargetFromState(map[string]any{}, bounds, 0, 80); has || !ret {
+		t.Fatal("empty peer (no view/boxes) means retracted (K3.1 P1-1)")
 	}
 	if _, has, ret := vfPeerTargetFromState(map[string]any{"view": nil}, bounds, 0, 80); has || !ret {
 		t.Fatal("explicit retract")
@@ -158,11 +158,15 @@ func (f *vfFake) runtime() vfRuntime {
 			}
 			return vfFitShortcut
 		},
-		PostZoomNotches: func(n int, _ vfContext) {
+		PostZoomNotches: func(n int, _ vfContext) int {
 			f.zoomCmds = append(f.zoomCmds, n)
 			f.ctx.Zoom = math.Min(2000, math.Max(10, f.ctx.Zoom*math.Pow(vfWheelZoomFactor, float64(n))))
+			return n
 		},
-		PostPanPixels:   func(p vfPoint, _ vfContext) { f.panCmds = append(f.panCmds, p) },
+		PostPanPixels: func(p vfPoint, _ vfContext) (float64, float64) {
+			f.panCmds = append(f.panCmds, p)
+			return p.X, p.Y
+		},
 		UserInteracting: func() bool { return f.userActive },
 		SendLocalView:   func(v map[string]any) { f.sent = append(f.sent, v) },
 		SetViewReporting: func(on bool) {

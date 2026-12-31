@@ -149,16 +149,27 @@ func vfCheckZoom(raw string) (float64, bool) {
 	return v, true
 }
 
+var vfZoomInlineStrip = regexp.MustCompile(`\s*(?:@\s*\d+(?:\.\d+)?%|\(\s*\d+(?:\.\d+)?%\s*\)|\bzoom\s*[:=]\s*\d+(?:\.\d+)?%)\s*$`)
+
+// vfDocumentToken derives a zoom-independent document identity: first drop a trailing
+// " - Affinity …" application suffix (Windows titles may place zoom before the app name,
+// e.g. "doc.afphoto @ 100% - Affinity Photo 2"), then strip trailing zoom forms (K3.1 P1-3).
 func vfDocumentToken(title string) string {
-	stripped := vfZoomSuffixStrip.ReplaceAllString(title, "")
-	if i := strings.LastIndex(stripped, " - "); i > 0 {
+	doc := strings.TrimSpace(title)
+	if i := strings.LastIndex(doc, " - "); i > 0 {
 		// Keep "doc.afphoto - Affinity Photo 2" → "doc.afphoto"; ignore pure app names.
-		head := strings.TrimSpace(stripped[:i])
-		if head != "" {
-			stripped = head
+		if head := strings.TrimSpace(doc[:i]); head != "" {
+			doc = head
 		}
 	}
-	return strings.TrimSpace(stripped)
+	for {
+		next := strings.TrimSpace(vfZoomInlineStrip.ReplaceAllString(vfZoomSuffixStrip.ReplaceAllString(doc, ""), ""))
+		if next == doc || next == "" {
+			break
+		}
+		doc = next
+	}
+	return doc
 }
 
 func vfSameWindow(a, b vfContext) bool {
@@ -250,6 +261,42 @@ func vfPanDeltaPixels(currentCenter, targetCenter vfPoint, zoom, maxPixels float
 // vfWheelDelta converts pixel pan to wheel deltas (Mac parity; sign is unverified on Windows hosts).
 func vfWheelDelta(pan vfPoint) (vertical, horizontal int32) {
 	return int32(math.Round(-pan.Y)), int32(math.Round(-pan.X))
+}
+
+// vfMaxWheelDeltaPerAxis caps the injected wheel delta on each axis (4 notches);
+// pan steps from the model (±vfMaxPanPixelsPerTick) stay well within it.
+const vfMaxWheelDeltaPerAxis = 4 * 120
+
+// vfClampWheelDelta clamps a wheel delta to [-limit, limit] (limit >= 0).
+func vfClampWheelDelta(v int32, limit int32) int32 {
+	if limit < 0 {
+		limit = -limit
+	}
+	if v > limit {
+		return limit
+	}
+	if v < -limit {
+		return -limit
+	}
+	return v
+}
+
+// vfOwnInputMagic is the high-half marker stamped into SendInput dwExtraInfo so the
+// low-level mouse hook can identify our own injected events by identity rather than
+// by a timing window (which could swallow a real user wheel right after injection).
+const vfOwnInputMagic uint64 = 0xAFF17E5E00000000
+
+// vfOwnInputTag returns the per-process dwExtraInfo tag for injected input.
+func vfOwnInputTag(pid uint32) uintptr {
+	if pid == 0 {
+		pid = 0xFFFFFFFF
+	}
+	return uintptr(vfOwnInputMagic | uint64(pid))
+}
+
+// vfIsOwnInput reports whether a hook event's dwExtraInfo was produced by us.
+func vfIsOwnInput(extra uintptr, pid uint32) bool {
+	return extra != 0 && extra == vfOwnInputTag(pid)
 }
 
 type vfMapping struct {
@@ -349,7 +396,8 @@ func vfDicts(raw any) []map[string]any {
 
 // vfPeerTargetFromState picks the follow target from a peer entry: explicit view
 // first, otherwise the first selection box (pan-only fallback). The third result
-// reports that the peer explicitly retracted view and has no usable selection.
+// reports that the peer has no usable target (view retracted — protocol removes
+// the key via delete m.view — and no selection), so the caller must clear stale targets.
 func vfPeerTargetFromState(peer map[string]any, bounds vfRect, spread int, localZoom float64) (vfTarget, bool, bool) {
 	if view, ok := peer["view"].(map[string]any); ok {
 		if t, ok := vfParseTarget(view); ok {
@@ -364,8 +412,7 @@ func vfPeerTargetFromState(peer map[string]any, bounds vfRect, spread int, local
 			return vfTarget{Spread: spread, Zoom: localZoom, CX: center.X, CY: center.Y, Approx: true, FromSelect: true}, true, false
 		}
 	}
-	_, hadView := peer["view"]
-	return vfTarget{}, false, hadView
+	return vfTarget{}, false, true
 }
 
 func vfLocalViewPayload(ctx vfContext, spread int, bounds vfRect, selection *vfPoint) (map[string]any, bool) {
@@ -512,8 +559,8 @@ func vfBuildMenu(joined, connected, spectator bool, following bool, followingID 
 	items = append(items, vfMenuItem{Kind: "header", Label: "跟随成员视角"})
 	count := 0
 	for _, p := range peers {
-		if p.ID == "" || p.ID == me {
-			continue
+		if p.ID == "" || p.ID == me || p.Spectator {
+			continue // chat-only/spectator members cannot be view-follow targets (Mac filterFollowCandidates parity)
 		}
 		id++
 		label := "跟随 " + p.Name
@@ -524,7 +571,8 @@ func vfBuildMenu(joined, connected, spectator bool, following bool, followingID 
 		}
 		items = append(items, vfMenuItem{
 			ID: id, Label: label, Kind: "follow-member", Member: p.ID,
-			Checked: following && followingID == p.ID, Enabled: joined,
+			Checked: following && followingID == p.ID,
+			Enabled: joined && connected && !spectator,
 		})
 		count++
 	}
@@ -542,6 +590,77 @@ func vfBuildMenu(joined, connected, spectator bool, following bool, followingID 
 // still rely on Enter/double-click.
 func vfShouldDispatchListDblClick(isDiscussionList, isHistoryList bool) bool {
 	return isHistoryList && !isDiscussionList
+}
+
+// vfOwnSelectionBoxes extracts this user's own normalized selection boxes from the
+// published peers list (core/client.mjs only publishes boxes per peer; K3.1 P2-1).
+func vfOwnSelectionBoxes(peers []map[string]any, me string) []map[string]any {
+	if me == "" {
+		return nil
+	}
+	for _, p := range peers {
+		if vfString(p["id"]) == me {
+			return vfDicts(p["boxes"])
+		}
+	}
+	return nil
+}
+
+// vfAlignMappingToLiveZoom overwrites the mapping's zoom with a fresh title reading
+// when valid (same "live current" idea as Mac) so commanded steps never compound
+// stale internal zoom (K3.1 P1-2).
+func vfAlignMappingToLiveZoom(m vfMapping, liveZoom float64, hasZoom bool) vfMapping {
+	if hasZoom && liveZoom >= 10 && liveZoom <= 2000 && !math.IsNaN(liveZoom) && !math.IsInf(liveZoom, 0) {
+		m.Zoom = liveZoom
+	}
+	return m
+}
+
+// vfAppliedZoom projects zoom after `applied` wheel notches actually submitted (0 → unchanged).
+func vfAppliedZoom(zoom float64, applied int) float64 {
+	if applied == 0 {
+		return zoom
+	}
+	return math.Min(2000, math.Max(10, zoom*math.Pow(vfWheelZoomFactor, float64(applied))))
+}
+
+// vfCenterForAppliedPan advances the logical center by only the pan pixels actually
+// injected per axis (logical screen pan convention, matching vfMatrixStep).
+func vfCenterForAppliedPan(center vfPoint, appliedX, appliedY, zoom float64) vfPoint {
+	if zoom < 10 || zoom > 2000 {
+		zoom = 100
+	}
+	scale := zoom / 100
+	return vfPoint{X: center.X + appliedX/scale, Y: center.Y + appliedY/scale}
+}
+
+// vfMenuBaseAbove allocates a view-follow menu command base guaranteed disjoint from
+// [altBase, altBase+altCount) (K3.1 P2-4).
+func vfMenuBaseAbove(defaultBase, altBase, altCount int) int {
+	base := defaultBase
+	if altCount > 0 && altBase+altCount+32 > base {
+		base = altBase + altCount + 32
+	}
+	return base
+}
+
+// vfClipRect intersects r with clip; ok=false when the intersection is unusable (K3.1 P2-8).
+func vfClipRect(r, clip vfRect) (vfRect, bool) {
+	x0, y0 := math.Max(r.X, clip.X), math.Max(r.Y, clip.Y)
+	x1, y1 := math.Min(r.X+r.W, clip.X+clip.W), math.Min(r.Y+r.H, clip.Y+clip.H)
+	if x1-x0 < 1 || y1-y0 < 1 || !(clip.W > 0 && clip.H > 0) {
+		return vfRect{}, false
+	}
+	return vfRect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}, true
+}
+
+// vfProjectVisibleRegion converts a logical ink rect (width/height) and a visible
+// screen rect into window-relative GDI region coordinates (l,t,r,b).
+func vfProjectVisibleRegion(logical, visible vfRect) (l, t, r, b int32) {
+	return int32(math.Floor(visible.X - logical.X)),
+		int32(math.Floor(visible.Y - logical.Y)),
+		int32(math.Ceil(visible.X + visible.W - logical.X)),
+		int32(math.Ceil(visible.Y + visible.H - logical.Y))
 }
 
 // vfReactionSpinnerDelay / MinDwell mirror delayedFlag semantics for reaction pending state.

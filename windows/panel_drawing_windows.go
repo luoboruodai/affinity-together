@@ -64,58 +64,56 @@ func reactionTargetInPackets(packets map[string]map[string]any, target int) bool
 
 var reactionSentAt = map[string]time.Time{}
 
+// reactionTargetPending is read-only for drawing: spinner lifecycle is advanced by the
+// UI timer (advanceReactions), so scrolled-out rows still dwell & expire (K3.1 P2-6).
 func (p *panel) reactionTargetPending(target int) (active bool, spinner bool) {
 	if target <= 0 {
 		return false, false
 	}
-	now := time.Now()
+	for _, pkt := range p.reactions {
+		if num(pkt, "target") == target {
+			active = true
+			break
+		}
+	}
+	if f := p.reactionFlags[target]; f != nil && f.visible {
+		return active, true
+	}
+	return active, false
+}
+
+// advanceReactions advances/evicts every per-target spinner flag centrally (UI timer)
+// and returns whether to keep animating and whether visibility changed.
+func (p *panel) advanceReactions(now time.Time) (animating, changed bool) {
 	for req := range reactionSentAt {
 		if _, live := p.reactions[req]; !live {
 			delete(reactionSentAt, req)
 		}
 	}
-	earliest := time.Time{}
+	pendingSent := map[int]time.Time{}
 	for req, pkt := range p.reactions {
-		if num(pkt, "target") != target {
+		t := num(pkt, "target")
+		if t <= 0 {
 			continue
 		}
-		active = true
-		if since, ok := reactionSentAt[req]; ok && (earliest.IsZero() || since.Before(earliest)) {
-			earliest = since
+		since := reactionSentAt[req] // zero when unknown (never back-dates)
+		if cur, ok := pendingSent[t]; !ok || (!since.IsZero() && (cur.IsZero() || since.Before(cur))) {
+			pendingSent[t] = since
 		}
 	}
 	if p.reactionFlags == nil {
 		p.reactionFlags = map[int]*delayedFlag{}
 	}
-	f := p.reactionFlags[target]
-	if f == nil {
-		f = &delayedFlag{}
-		p.reactionFlags[target] = f
-	}
-	// First-seen pending with no known send time starts its 300ms clock at `now`
-	// (never back-dated), and stays visible at least 500ms once shown.
-	spinner, evict := reactionSpinnerState(f, active, earliest, now)
-	if evict {
-		delete(p.reactionFlags, target)
-	}
-	return active, spinner
-}
-
-// reactionFlagsAnimating reports whether any per-target pending glyph still
-// needs timer repaints (waiting out its delay or its 500ms minimum dwell).
-func (p *panel) reactionFlagsAnimating(now time.Time) bool {
-	if len(p.reactionFlags) == 0 {
-		return false
-	}
-	if len(p.reactions) > 0 {
-		return true
-	}
-	for _, f := range p.reactionFlags {
-		if f != nil && f.visible && now.Sub(f.shownAt) < vfReactionSpinnerMinDwell {
-			return true
+	animating, changed = advanceReactionSpinners(p.reactionFlags, pendingSent, len(p.reactions) > 0, now)
+	if !p.reduceMotion {
+		for _, f := range p.reactionFlags {
+			if f != nil && f.visible {
+				animating = true // spinner glyph rotates while visible
+				break
+			}
 		}
 	}
-	return false
+	return animating, changed
 }
 
 func (p *panel) reactionTargetFailed(target int) bool {

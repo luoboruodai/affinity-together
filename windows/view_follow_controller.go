@@ -20,15 +20,17 @@ const (
 )
 
 type vfRuntime struct {
-	IsTrusted        func() bool
-	Available        func() bool // connected/editable document (overlay availability)
-	HostPID          func() (uint32, bool)
-	FrontmostPID     func() (uint32, bool)
-	AllowExplicit    func(pid uint32) bool
-	ReadContext      func(pid uint32) (vfContext, bool)
-	PerformFit       func(ctx vfContext) vfFitTrigger
-	PostZoomNotches  func(notches int, ctx vfContext)
-	PostPanPixels    func(pan vfPoint, ctx vfContext)
+	IsTrusted     func() bool
+	Available     func() bool // connected/editable document (overlay availability)
+	HostPID       func() (uint32, bool)
+	FrontmostPID  func() (uint32, bool)
+	AllowExplicit func(pid uint32) bool
+	ReadContext   func(pid uint32) (vfContext, bool)
+	PerformFit    func(ctx vfContext) vfFitTrigger
+	// PostZoomNotches returns the number of notches actually submitted (0 on failure).
+	PostZoomNotches func(notches int, ctx vfContext) int
+	// PostPanPixels returns the pixel pan (logical convention) actually applied per axis (K3.1 P1-2).
+	PostPanPixels    func(pan vfPoint, ctx vfContext) (appliedX, appliedY float64)
 	UserInteracting  func() bool
 	SendLocalView    func(payload map[string]any) // nil retracts
 	SetViewReporting func(enabled bool)
@@ -58,6 +60,7 @@ const (
 type vfController struct {
 	rt vfRuntime
 
+	me          string
 	followingID string
 	status      string
 	shareActive bool
@@ -125,6 +128,20 @@ func (c *vfController) halt(status string) {
 	c.setReporting(false)
 	c.stopSharing(true, "")
 	c.status = status
+}
+
+// haltSilent halts follow & share without emitting any network/pipe callbacks (shutdown path, K3.1 P1-6).
+func (c *vfController) haltSilent(status string) {
+	saved := c.rt
+	c.rt.SetViewReporting, c.rt.SendLocalView = nil, nil
+	c.halt(status)
+	c.rt = saved
+}
+
+func (c *vfController) setMe(me string) {
+	if me != "" {
+		c.me = me
+	}
 }
 
 func (c *vfController) reset() {
@@ -329,8 +346,13 @@ func (c *vfController) StartFollowing(memberID string, now time.Time) {
 		return
 	}
 	if c.peerKnown {
-		if _, exists := c.peers[memberID]; !exists {
+		brief, exists := c.peers[memberID]
+		if !exists {
 			c.status = "该成员已离线，未开始跟随"
+			return
+		}
+		if brief.Spectator {
+			c.status = "仅聊天成员没有画布视角，无法跟随"
 			return
 		}
 	}
@@ -437,20 +459,25 @@ func (c *vfController) HandleState(dict map[string]any) {
 		c.reset()
 		return
 	}
-	if c.shareActive {
-		if boxes := vfDicts(dict["selectionBoxes"]); len(boxes) > 0 {
-			if pt, ok := vfSelectionCenter(boxes[0], c.spreadBounds); ok {
-				c.shareSel = &pt
-			} else {
-				c.shareSel = nil
-			}
-		} else {
-			c.shareSel = nil
-		}
+	if me := vfString(dict["me"]); me != "" {
+		c.me = me
 	}
 	peers := vfDicts(dict["peers"])
 	if peers == nil {
 		return
+	}
+	// Mac Bridge.followState parity: our own boxes arrive inside our own peer row (K3.1 P2-1).
+	if c.shareActive {
+		c.shareSel = nil
+		boxes := vfDicts(dict["selectionBoxes"])
+		if own := vfOwnSelectionBoxes(peers, c.me); own != nil {
+			boxes = own
+		}
+		if len(boxes) > 0 {
+			if pt, ok := vfSelectionCenter(boxes[0], c.spreadBounds); ok {
+				c.shareSel = &pt
+			}
+		}
 	}
 	next := map[string]vfPeerBrief{}
 	var followed map[string]any
@@ -648,22 +675,26 @@ func (c *vfController) followTick(now time.Time) {
 	if !allowZoom {
 		tgt.FromSelect = true // pan only
 	}
-	step := vfMatrixStep(*c.mapping, tgt, ctx.Canvas)
-	if step.ZoomNotches == 0 && step.PanPixels == (vfPoint{}) {
-		c.mapping = &vfMapping{Spread: step.Next.Spread, Zoom: c.mapping.Zoom, Center: step.Next.Center, Canvas: step.Next.Canvas}
-		return
-	}
+	// Live title zoom (when readable) is authoritative: align before stepping so an
+	// ineffective SendInput can never compound the internal zoom (K3.1 P1-2).
+	base := vfAlignMappingToLiveZoom(*c.mapping, ctx.Zoom, ctx.HasZoom)
+	step := vfMatrixStep(base, tgt, ctx.Canvas)
+	next := vfMapping{Spread: step.Next.Spread, Zoom: base.Zoom, Center: base.Center, Canvas: step.Next.Canvas}
 	if step.ZoomNotches != 0 && c.rt.PostZoomNotches != nil {
-		c.guard.recordCommand(step.ZoomNotches, ctx.Zoom, target.Zoom)
-		c.rt.PostZoomNotches(step.ZoomNotches, ctx)
-		c.commandedZoom = true
-		c.mapping.Zoom = step.Next.Zoom
+		applied := c.rt.PostZoomNotches(step.ZoomNotches, ctx)
+		if applied != 0 {
+			c.guard.recordCommand(applied, ctx.Zoom, target.Zoom)
+			c.commandedZoom = true
+			next.Zoom = vfAppliedZoom(base.Zoom, applied)
+		}
 	}
 	if step.PanPixels != (vfPoint{}) && c.rt.PostPanPixels != nil {
-		c.rt.PostPanPixels(step.PanPixels, ctx)
-		c.mapping.Center = step.Next.Center
+		ax, ay := c.rt.PostPanPixels(step.PanPixels, ctx)
+		if ax != 0 || ay != 0 {
+			next.Center = vfCenterForAppliedPan(base.Center, ax, ay, base.Zoom)
+		}
 	}
-	c.mapping.Canvas = step.Next.Canvas
+	c.mapping = &next
 	_ = vfStatusOtherSpreadHold
 	_ = now
 }

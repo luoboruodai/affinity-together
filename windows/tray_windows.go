@@ -8,13 +8,14 @@
 //   - Session shutdown / installer Restart Manager (WM_QUERYENDSESSION, incl.
 //     ENDSESSION_CLOSEAPP; WM_ENDSESSION) never prompts and quits for real.
 //   - TOGETHER_NO_TRAY=1 disables hiding (WM_CLOSE quits) for headless/CI use.
-//   - If adding the tray icon fails, WM_CLOSE falls back to a real quit so the
-//     app can never become an unreachable background process.
+//   - If adding the tray icon fails, WM_CLOSE asks before quitting (direct quit
+//     when TOGETHER_NO_TRAY=1) so the app can never become unreachable.
 package main
 
 import (
 	"os"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -217,7 +218,9 @@ func (p *panel) handleCloseRequest() uintptr {
 		return 0
 	}
 	if !p.ensureTray() {
-		p.requestQuit(false)
+		// Tray unavailable: never hide into an unreachable background process. Confirm
+		// before quitting (unless TOGETHER_NO_TRAY=1 explicitly disables the tray).
+		p.requestQuit(!trayDisabledByEnv())
 		return 0
 	}
 	if p.vf != nil {
@@ -247,7 +250,11 @@ func (p *panel) handleEndSession(wParam uintptr) uintptr {
 	if wParam != 0 {
 		p.systemEnding = true
 		p.quitForReal()
+		return 0
 	}
+	// Shutdown was cancelled by another app: clear the ending state so normal
+	// close-to-tray and confirm-exit keep working (K3.1 P2-2).
+	p.systemEnding = false
 	return 0
 }
 
@@ -259,17 +266,27 @@ func (p *panel) requestQuit(confirm bool) {
 	p.quitForReal()
 }
 
+// bridgeGraceForQuit bounds the post-loop wait for core to exit before killing it.
+func (p *panel) bridgeGraceForQuit() time.Duration {
+	if p.systemEnding {
+		return 500 * time.Millisecond
+	}
+	return 1500 * time.Millisecond
+}
+
 func (p *panel) quitForReal() {
 	if p.ending {
 		return
 	}
 	p.ending = true
 	if p.vf != nil {
-		p.vf.halt("正在退出…")
+		p.vf.haltSilent("正在退出…")
 	}
-	if p.joined {
-		p.bridge.send(map[string]any{"op": "leave"})
-		p.bridge.send(map[string]any{"op": "unsubscribe"})
+	// Best-effort, never blocks inside WM_ENDSESSION/WM_CLOSE (K3.1 P1-6); stdin EOF
+	// after the loop exits triggers core's graceful close, bounded by bridgeGraceForQuit.
+	if p.joined && !p.systemEnding {
+		p.bridge.sendBestEffort(map[string]any{"op": "leave"})
+		p.bridge.sendBestEffort(map[string]any{"op": "unsubscribe"})
 	}
 	p.removeTray()
 	if p.h != 0 {
